@@ -1,0 +1,482 @@
+use clutchbox_core::events::{EventKind, GameEvent, GameKind};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tracing::{debug, info};
+
+pub const LOL_LIVE_API_URL: &str = "https://127.0.0.1:2999/liveclientdata/allgamedata";
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LolAllGameData {
+    #[serde(rename = "activePlayer")]
+    pub active_player: Option<ActivePlayer>,
+    #[serde(rename = "allPlayers", default)]
+    pub all_players: Vec<LolPlayer>,
+    pub events: Option<LolEventContainer>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ActivePlayer {
+    #[serde(rename = "summonerName")]
+    pub summoner_name: Option<String>,
+    #[serde(rename = "riotId")]
+    pub riot_id: Option<String>,
+    #[serde(rename = "riotIdGameName")]
+    pub riot_id_game_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LolPlayer {
+    #[serde(rename = "summonerName")]
+    pub summoner_name: Option<String>,
+    #[serde(rename = "riotId")]
+    pub riot_id: Option<String>,
+    #[serde(rename = "riotIdGameName")]
+    pub riot_id_game_name: Option<String>,
+    pub team: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LolEventContainer {
+    #[serde(rename = "Events", default)]
+    pub events: Vec<LolRawEvent>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LolRawEvent {
+    #[serde(rename = "EventID")]
+    pub event_id: i64,
+    #[serde(rename = "EventName")]
+    pub event_name: String,
+    #[serde(rename = "EventTime", default)]
+    pub event_time: f64,
+    #[serde(rename = "KillerName")]
+    pub killer_name: Option<String>,
+    #[serde(rename = "VictimName")]
+    pub victim_name: Option<String>,
+    #[serde(rename = "Recipient")]
+    pub recipient: Option<String>,
+    #[serde(rename = "Assisters", default)]
+    pub assisters: Vec<String>,
+    #[serde(rename = "KillStreak")]
+    pub kill_streak: Option<u32>,
+    #[serde(rename = "Stolen")]
+    pub stolen: Option<String>,
+    #[serde(rename = "AcingTeam")]
+    pub acing_team: Option<String>,
+}
+
+/// Stateful LoL Live Client Data tracker with Riot ID normalization and killstreak-based Shutdown tracking.
+#[derive(Debug, Default)]
+pub struct LolStateTracker {
+    initialized: bool,
+    last_event_id: i64,
+    champion_streaks: HashMap<String, u32>,
+}
+
+impl LolStateTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.initialized = false;
+        self.last_event_id = -1;
+        self.champion_streaks.clear();
+    }
+
+    pub fn process(&mut self, data: &LolAllGameData, now_ms: u64) -> Vec<GameEvent> {
+        let Some(raw_events) = data.events.as_ref().map(|c| &c.events) else {
+            return Vec::new();
+        };
+
+        let player_aliases = collect_player_aliases(data.active_player.as_ref());
+        let player_team = find_player_team(&player_aliases, &data.all_players);
+
+        // Detect new match reset if event IDs dropped back below our last seen ID.
+        if let Some(max_id) = raw_events.iter().map(|e| e.event_id).max() {
+            if self.initialized && max_id < self.last_event_id {
+                self.reset();
+            }
+        }
+
+        // On first poll (e.g. mid-match attach), replay streaks silently without emitting old events.
+        if !self.initialized {
+            for ev in raw_events {
+                update_streaks(&mut self.champion_streaks, ev);
+                self.last_event_id = self.last_event_id.max(ev.event_id);
+            }
+            self.initialized = true;
+            return Vec::new();
+        }
+
+        let mut detected = Vec::new();
+
+        for ev in raw_events {
+            if ev.event_id <= self.last_event_id {
+                continue;
+            }
+            self.last_event_id = ev.event_id;
+
+            let killer_is_me = ev
+                .killer_name
+                .as_deref()
+                .is_some_and(|n| matches_alias(n, &player_aliases));
+            let victim_is_me = ev
+                .victim_name
+                .as_deref()
+                .is_some_and(|n| matches_alias(n, &player_aliases));
+            let assist_is_me = ev
+                .assisters
+                .iter()
+                .any(|n| matches_alias(n, &player_aliases));
+            let recipient_is_me = ev
+                .recipient
+                .as_deref()
+                .is_some_and(|n| matches_alias(n, &player_aliases));
+            let is_stolen = ev
+                .stolen
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+
+            match ev.event_name.as_str() {
+                "ChampionKill" => {
+                    let victim_streak = ev
+                        .victim_name
+                        .as_deref()
+                        .and_then(|v| self.champion_streaks.get(&normalize_name(v)))
+                        .copied()
+                        .unwrap_or(0);
+
+                    if killer_is_me {
+                        let victim = ev.victim_name.as_deref().unwrap_or("enemy");
+                        detected.push(GameEvent::new(
+                            GameKind::Lol,
+                            EventKind::LolKill,
+                            now_ms,
+                            Some(format!("Killed {victim}")),
+                        ));
+                        if victim_streak >= 2 {
+                            detected.push(GameEvent::new(
+                                GameKind::Lol,
+                                EventKind::LolShutdown,
+                                now_ms,
+                                Some(format!("Shutdown on {victim} ({victim_streak} streak)")),
+                            ));
+                        }
+                    } else if assist_is_me {
+                        detected.push(GameEvent::new(
+                            GameKind::Lol,
+                            EventKind::LolAssist,
+                            now_ms,
+                            ev.victim_name.as_ref().map(|v| format!("Assist on {v}")),
+                        ));
+                    } else if victim_is_me {
+                        detected.push(GameEvent::new(
+                            GameKind::Lol,
+                            EventKind::LolDeath,
+                            now_ms,
+                            ev.killer_name.as_ref().map(|k| format!("Killed by {k}")),
+                        ));
+                    }
+                }
+                "Multikill" if killer_is_me => {
+                    let kind = match ev.kill_streak.unwrap_or(0) {
+                        2 => Some(EventKind::LolDoubleKill),
+                        3 => Some(EventKind::LolTripleKill),
+                        4 => Some(EventKind::LolQuadraKill),
+                        n if n >= 5 => Some(EventKind::LolPentaKill),
+                        _ => None,
+                    };
+                    if let Some(k) = kind {
+                        detected.push(GameEvent::new(GameKind::Lol, k, now_ms, None));
+                    }
+                }
+                "FirstBlood" if recipient_is_me => {
+                    detected.push(GameEvent::new(
+                        GameKind::Lol,
+                        EventKind::LolFirstBlood,
+                        now_ms,
+                        Some("First Blood".into()),
+                    ));
+                }
+                "Ace" => {
+                    if let (Some(my_team), Some(acing_team)) =
+                        (player_team.as_deref(), ev.acing_team.as_deref())
+                    {
+                        if my_team.eq_ignore_ascii_case(acing_team) {
+                            detected.push(GameEvent::new(
+                                GameKind::Lol,
+                                EventKind::LolAce,
+                                now_ms,
+                                Some("Team ACE".into()),
+                            ));
+                        }
+                    }
+                }
+                "DragonKill" if killer_is_me || assist_is_me => {
+                    detected.push(GameEvent::new(
+                        GameKind::Lol,
+                        EventKind::LolDragonKill,
+                        now_ms,
+                        None,
+                    ));
+                    if is_stolen {
+                        detected.push(GameEvent::new(
+                            GameKind::Lol,
+                            EventKind::LolDragonSteal,
+                            now_ms,
+                            Some("Dragon Steal".into()),
+                        ));
+                    }
+                }
+                "BaronKill" if killer_is_me || assist_is_me => {
+                    detected.push(GameEvent::new(
+                        GameKind::Lol,
+                        EventKind::LolBaronKill,
+                        now_ms,
+                        None,
+                    ));
+                    if is_stolen {
+                        detected.push(GameEvent::new(
+                            GameKind::Lol,
+                            EventKind::LolBaronSteal,
+                            now_ms,
+                            Some("Baron Steal".into()),
+                        ));
+                    }
+                }
+                "HeraldKill" if killer_is_me || assist_is_me => {
+                    detected.push(GameEvent::new(
+                        GameKind::Lol,
+                        EventKind::LolHeraldKill,
+                        now_ms,
+                        None,
+                    ));
+                }
+                "HordeKill" if killer_is_me || assist_is_me => {
+                    detected.push(GameEvent::new(
+                        GameKind::Lol,
+                        EventKind::LolVoidgrubsKill,
+                        now_ms,
+                        None,
+                    ));
+                }
+                "TurretKilled" if killer_is_me => {
+                    detected.push(GameEvent::new(
+                        GameKind::Lol,
+                        EventKind::LolTurretKill,
+                        now_ms,
+                        None,
+                    ));
+                }
+                "InhibKilled" if killer_is_me => {
+                    detected.push(GameEvent::new(
+                        GameKind::Lol,
+                        EventKind::LolInhibitorKill,
+                        now_ms,
+                        None,
+                    ));
+                }
+                _ => {}
+            }
+
+            update_streaks(&mut self.champion_streaks, ev);
+        }
+
+        detected
+    }
+}
+
+fn update_streaks(streaks: &mut HashMap<String, u32>, ev: &LolRawEvent) {
+    if ev.event_name == "ChampionKill" {
+        if let Some(killer) = ev.killer_name.as_deref() {
+            *streaks.entry(normalize_name(killer)).or_insert(0) += 1;
+        }
+        if let Some(victim) = ev.victim_name.as_deref() {
+            streaks.insert(normalize_name(victim), 0);
+        }
+    }
+}
+
+fn normalize_name(name: &str) -> String {
+    name.split('#').next().unwrap_or(name).trim().to_lowercase()
+}
+
+fn collect_player_aliases(active: Option<&ActivePlayer>) -> Vec<String> {
+    let mut aliases = Vec::new();
+    let Some(active) = active else {
+        return aliases;
+    };
+    for candidate in [
+        active.summoner_name.as_deref(),
+        active.riot_id.as_deref(),
+        active.riot_id_game_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let full = candidate.trim().to_lowercase();
+        let base = normalize_name(candidate);
+        if !full.is_empty() && !aliases.contains(&full) {
+            aliases.push(full);
+        }
+        if !base.is_empty() && !aliases.contains(&base) {
+            aliases.push(base);
+        }
+    }
+    aliases
+}
+
+fn matches_alias(name: &str, aliases: &[String]) -> bool {
+    let full = name.trim().to_lowercase();
+    let base = normalize_name(name);
+    aliases.iter().any(|a| a == &full || a == &base)
+}
+
+fn find_player_team(aliases: &[String], players: &[LolPlayer]) -> Option<String> {
+    for p in players {
+        let matched = [
+            p.summoner_name.as_deref(),
+            p.riot_id.as_deref(),
+            p.riot_id_game_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| matches_alias(n, aliases));
+        if matched {
+            return p.team.clone();
+        }
+    }
+    None
+}
+
+/// Polls Riot's official local Live Client Data API (`https://127.0.0.1:2999/liveclientdata/allgamedata`).
+pub async fn run_lol_live_poller(
+    poll_interval_ms: u64,
+    tx: mpsc::Sender<GameEvent>,
+    clock_start: Instant,
+) -> anyhow::Result<()> {
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true) // Riot local HTTPS uses self-signed cert on 127.0.0.1
+        .timeout(Duration::from_millis(800))
+        .build()?;
+
+    let mut tracker = LolStateTracker::new();
+    let mut connected = false;
+    let mut ticker = tokio::time::interval(Duration::from_millis(poll_interval_ms.max(200)));
+
+    info!(url = LOL_LIVE_API_URL, poll_interval_ms, "LoL Live Client poller started");
+
+    loop {
+        ticker.tick().await;
+        match client.get(LOL_LIVE_API_URL).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if !connected {
+                    info!("Connected to active League of Legends match API");
+                    connected = true;
+                }
+                if let Ok(data) = resp.json::<LolAllGameData>().await {
+                    let now_ms = clock_start.elapsed().as_millis() as u64;
+                    for ev in tracker.process(&data, now_ms) {
+                        debug!(?ev, "LoL event detected");
+                        if tx.send(ev).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            _ => {
+                if connected {
+                    info!("League of Legends match ended or API disconnected");
+                    connected = false;
+                    tracker.reset();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_riot_id_normalized_multikill_shutdown_and_baron_steal() {
+        let mut tracker = LolStateTracker::new();
+
+        // Initial snapshot with an existing enemy killstreak of 2
+        let seed = LolAllGameData {
+            active_player: Some(ActivePlayer {
+                summoner_name: Some("Chemy#TR1".into()),
+                riot_id: Some("Chemy#TR1".into()),
+                riot_id_game_name: Some("Chemy".into()),
+            }),
+            all_players: vec![LolPlayer {
+                summoner_name: Some("Chemy#TR1".into()),
+                riot_id: Some("Chemy#TR1".into()),
+                riot_id_game_name: Some("Chemy".into()),
+                team: Some("ORDER".into()),
+            }],
+            events: Some(LolEventContainer {
+                events: vec![
+                    LolRawEvent {
+                        event_id: 1,
+                        event_name: "ChampionKill".into(),
+                        killer_name: Some("EnemyYasuo".into()),
+                        victim_name: Some("Ally1".into()),
+                        ..Default::default()
+                    },
+                    LolRawEvent {
+                        event_id: 2,
+                        event_name: "ChampionKill".into(),
+                        killer_name: Some("EnemyYasuo".into()),
+                        victim_name: Some("Ally2".into()),
+                        ..Default::default()
+                    },
+                ],
+            }),
+        };
+        assert!(tracker.process(&seed, 1_000).is_empty());
+
+        // Next poll: Chemy kills EnemyYasuo (Shutdown!), gets DoubleKill, and steals Baron!
+        let next = LolAllGameData {
+            active_player: seed.active_player,
+            all_players: seed.all_players,
+            events: Some(LolEventContainer {
+                events: vec![
+                    LolRawEvent {
+                        event_id: 3,
+                        event_name: "ChampionKill".into(),
+                        killer_name: Some("Chemy".into()), // Note: Riot API omits #TR1 here!
+                        victim_name: Some("EnemyYasuo".into()),
+                        ..Default::default()
+                    },
+                    LolRawEvent {
+                        event_id: 4,
+                        event_name: "Multikill".into(),
+                        killer_name: Some("Chemy".into()),
+                        kill_streak: Some(2),
+                        ..Default::default()
+                    },
+                    LolRawEvent {
+                        event_id: 5,
+                        event_name: "BaronKill".into(),
+                        killer_name: Some("Chemy".into()),
+                        stolen: Some("True".into()),
+                        ..Default::default()
+                    },
+                ],
+            }),
+        };
+
+        let evs = tracker.process(&next, 12_000);
+        let kinds: Vec<EventKind> = evs.iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&EventKind::LolKill));
+        assert!(kinds.contains(&EventKind::LolShutdown));
+        assert!(kinds.contains(&EventKind::LolDoubleKill));
+        assert!(kinds.contains(&EventKind::LolBaronKill));
+        assert!(kinds.contains(&EventKind::LolBaronSteal));
+    }
+}

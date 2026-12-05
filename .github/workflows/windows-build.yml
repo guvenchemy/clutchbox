@@ -1,0 +1,35 @@
+name: Windows Build & Test
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-build:
+    name: Build & Test (Windows x86_64 MSVC)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build release clutchbox-daemon.exe
+        run: cargo build --release -p clutchbox-daemon
+
+      - name: Upload Windows binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clutchbox-daemon-windows-x86_64
+          path: target/release/clutchbox-daemon.exe
+          if-no-files-found: error
