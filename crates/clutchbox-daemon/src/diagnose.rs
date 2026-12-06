@@ -69,6 +69,28 @@ pub fn run_diagnostics(config: &AppConfig, config_path: &Path) -> String {
         config.lol.scaling.label(),
         config.cs2.gsi_port
     );
+    let _ = writeln!(
+        out,
+        "Audio tracks: Game={} | Comms={} ({}) | Mic={} ({}) @ {} kbps AAC",
+        config.audio.game_track_enabled,
+        config.audio.comms_track_enabled,
+        config.audio.comms_process_name,
+        config.audio.mic_track_enabled,
+        config
+            .audio
+            .mic_device_name
+            .as_deref()
+            .unwrap_or("Default"),
+        config.audio.track_bitrate_kbps
+    );
+
+    let mics = clutchbox_capture::audio::list_microphone_devices();
+    if !mics.is_empty() {
+        let _ = writeln!(out, "Microphones :");
+        for (i, mic) in mics.iter().enumerate() {
+            let _ = writeln!(out, "  [{i}] {mic}");
+        }
+    }
 
     let steam_roots = discover_steam_roots();
     match steam_gsi::find_cs2_cfg_dir(&steam_roots) {

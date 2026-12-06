@@ -1,8 +1,12 @@
 pub mod annexb;
+pub mod audio;
+pub mod audio_dsp;
 pub mod hotkey;
 pub mod mp4_muxer;
 pub mod scaling;
 
+#[cfg(windows)]
+mod win_audio;
 #[cfg(windows)]
 mod win_pipeline;
 #[cfg(not(windows))]

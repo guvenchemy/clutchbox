@@ -1,9 +1,11 @@
 mod diagnose;
 mod process_watch;
+mod tray;
 
 use anyhow::Result;
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
+use clutchbox_capture::audio::{start_audio_capture, AudioCaptureHandle};
 use clutchbox_capture::hotkey::{play_clip_chime, spawn_global_hotkey};
 use clutchbox_capture::mp4_muxer::write_h264_mp4_and_sidecar;
 use clutchbox_capture::{start_capture_session, CaptureHandle, CaptureOptions};
@@ -14,12 +16,13 @@ use clutchbox_core::events::{EventKind, GameEvent, GameKind};
 use clutchbox_core::ring_buffer::RamRingBuffer;
 use clutchbox_core::steam_gsi;
 use clutchbox_games::{cs2_gsi, lol_live};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use tray::{spawn_system_tray, TrayAction, TrayInit};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliScaling {
@@ -64,7 +67,7 @@ struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
 
-    /// Run hardware, display, encoder (NVENC/AMF/QSV) and Steam/CS2 diagnostics and exit.
+    /// Run hardware, display, encoder (NVENC/AMF/QSV), audio, and Steam/CS2 diagnostics and exit.
     #[arg(long)]
     diagnose: bool,
 
@@ -76,7 +79,7 @@ struct Cli {
     #[arg(long)]
     listen_events: bool,
 
-    /// Record a test MP4 clip of N seconds using the live GPU capture + HW encoder + RAM ring buffer.
+    /// Record a test MP4 clip (video + multi-track audio) of N seconds via the live RAM ring buffer.
     #[arg(long, value_name = "SECONDS")]
     record_test: Option<u64>,
 
@@ -87,6 +90,23 @@ struct Cli {
     /// Keep capture active immediately for testing without waiting for `cs2.exe` / `League of Legends.exe`.
     #[arg(long, value_enum)]
     force_game: Option<CliGame>,
+
+    /// Disable the Windows system tray icon (headless console mode).
+    #[arg(long)]
+    no_tray: bool,
+}
+
+struct ActiveSession {
+    game: GameKind,
+    video: CaptureHandle,
+    audio: AudioCaptureHandle,
+}
+
+impl ActiveSession {
+    fn stop(self) {
+        self.audio.stop();
+        self.video.stop();
+    }
 }
 
 #[tokio::main]
@@ -111,25 +131,7 @@ async fn main() -> Result<()> {
     }
 
     if cli.install_gsi {
-        let steam_roots = diagnose::discover_steam_roots();
-        match steam_gsi::find_cs2_cfg_dir(&steam_roots) {
-            Some(cfg_dir) => {
-                let installed = steam_gsi::install_gsi_cfg_into(
-                    &cfg_dir,
-                    config.cs2.gsi_port,
-                    &config.cs2.gsi_token,
-                )?;
-                println!("Installed CS2 GSI config at: {}", installed.display());
-                println!("Restart CS2 if it is already running.");
-            }
-            None => {
-                eprintln!(
-                    "Could not locate Counter-Strike 2 cfg directory automatically.\n\
-                     Searched Steam roots: {steam_roots:?}"
-                );
-                std::process::exit(1);
-            }
-        }
+        install_cs2_gsi_cli(&config)?;
         return Ok(());
     }
 
@@ -149,6 +151,7 @@ async fn main() -> Result<()> {
         est_ring_buffer_mib = format!("{:.1}", config.estimate_ring_buffer_mib()),
         cs2_scaling = config.cs2.scaling.label(),
         lol_scaling = config.lol.scaling.label(),
+        audio_tracks = config.audio.enabled_track_count(),
         manual_hotkey = %config.clipping.manual_hotkey,
         "Starting ClutchBox daemon"
     );
@@ -156,9 +159,21 @@ async fn main() -> Result<()> {
     let clock_start = Instant::now();
     let (ev_tx, mut ev_rx) = mpsc::channel::<GameEvent>(256);
     let (hk_tx, mut hk_rx) = mpsc::channel::<()>(16);
+    let (tray_tx, mut tray_rx) = mpsc::channel::<TrayAction>(16);
 
     if let Err(err) = spawn_global_hotkey(&config.clipping.manual_hotkey, hk_tx) {
         warn!(?err, hotkey = %config.clipping.manual_hotkey, "Global hotkey disabled");
+    }
+
+    if !cli.no_tray && !cli.listen_events {
+        spawn_system_tray(
+            TrayInit {
+                manual_hotkey: config.clipping.manual_hotkey.clone(),
+                clips_dir: config.general.clips_dir.clone(),
+                config_path: cfg_path.clone(),
+            },
+            tray_tx,
+        );
     }
 
     if config.cs2.enabled {
@@ -186,20 +201,12 @@ async fn main() -> Result<()> {
     let max_bytes = ((config.estimate_ring_buffer_mib() * 1.35) * 1024.0 * 1024.0) as usize;
     let ring_buffer = Arc::new(Mutex::new(RamRingBuffer::new(buffer_secs, max_bytes)));
 
-    let mut active_game: Option<GameKind> = None;
-    let mut active_capture: Option<CaptureHandle> = None;
+    let mut active_session: Option<ActiveSession> = None;
     let mut chainer = EventChainer::new();
 
     if !cli.listen_events {
         if let Some(forced) = cli.force_game.map(GameKind::from) {
-            start_game_capture(
-                forced,
-                &config,
-                &ring_buffer,
-                clock_start,
-                &mut active_game,
-                &mut active_capture,
-            );
+            active_session = start_game_session(forced, &config, &ring_buffer, clock_start);
         }
     }
 
@@ -208,7 +215,7 @@ async fn main() -> Result<()> {
 
     info!(
         mode = if cli.listen_events { "listen-events" } else { "live-capture" },
-        "ClutchBox ready (Ctrl+C to exit)..."
+        "ClutchBox ready (Ctrl+C or tray Quit to exit)..."
     );
 
     loop {
@@ -224,94 +231,180 @@ async fn main() -> Result<()> {
                     "Game event received"
                 );
                 if let Some(completed) = chainer.on_event(ev, &config) {
-                    handle_completed_clip(&completed, &config, &ring_buffer, active_capture.as_ref());
+                    handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref());
                 }
             }
             Some(()) = hk_rx.recv() => {
-                let target_game = active_game.unwrap_or(GameKind::Cs2);
+                let target_game = active_session.as_ref().map(|s| s.game).unwrap_or(GameKind::Cs2);
                 let now_ms = clock_start.elapsed().as_millis() as u64;
                 info!(game = target_game.folder_name(), secs = config.clipping.manual_replay_secs, "Manual Instant Replay hotkey triggered");
                 let completed = chainer.trigger_manual_replay(target_game, now_ms, &config.clipping);
-                handle_completed_clip(&completed, &config, &ring_buffer, active_capture.as_ref());
+                handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref());
+            }
+            Some(action) = tray_rx.recv() => {
+                match action {
+                    TrayAction::ManualReplay => {
+                        let target_game = active_session.as_ref().map(|s| s.game).unwrap_or(GameKind::Cs2);
+                        let now_ms = clock_start.elapsed().as_millis() as u64;
+                        let completed = chainer.trigger_manual_replay(target_game, now_ms, &config.clipping);
+                        handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref());
+                    }
+                    TrayAction::OpenClipsDir => {
+                        let _ = std::fs::create_dir_all(&config.general.clips_dir);
+                        open_in_shell(&config.general.clips_dir);
+                    }
+                    TrayAction::OpenConfig => {
+                        open_in_shell(&cfg_path);
+                    }
+                    TrayAction::InstallCs2Gsi => {
+                        if let Err(err) = install_cs2_gsi_cli(&config) {
+                            warn!(?err, "CS2 GSI install from tray failed");
+                        }
+                    }
+                    TrayAction::OpenViewer => {
+                        launch_viewer_companion();
+                    }
+                    TrayAction::Quit => {
+                        info!("Quit requested from system tray");
+                        break;
+                    }
+                }
             }
             _ = tick.tick() => {
                 let now_ms = clock_start.elapsed().as_millis() as u64;
                 if let Some(completed) = chainer.tick(now_ms) {
-                    handle_completed_clip(&completed, &config, &ring_buffer, active_capture.as_ref());
+                    handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref());
                 }
             }
             _ = proc_tick.tick(), if !cli.listen_events && cli.force_game.is_none() => {
                 let detected = process_watch::detect_running_game();
-                if detected != active_game {
-                    if active_game.is_some() {
+                let current_game = active_session.as_ref().map(|s| s.game);
+                if detected != current_game {
+                    if let Some(session) = active_session.take() {
                         let now_ms = clock_start.elapsed().as_millis() as u64;
                         if let Some(completed) = chainer.flush(now_ms) {
-                            handle_completed_clip(&completed, &config, &ring_buffer, active_capture.as_ref());
+                            handle_completed_clip(&completed, &config, &ring_buffer, Some(&session));
                         }
-                        if let Some(handle) = active_capture.take() {
-                            handle.stop();
-                        }
+                        session.stop();
                         ring_buffer.lock().expect("ring lock").clear();
-                        info!("Game exited: capture stopped and RAM ring buffer released");
-                        active_game = None;
+                        info!("Game exited: video+audio capture stopped and RAM ring buffer released");
                     }
                     if let Some(game) = detected {
-                        start_game_capture(
-                            game,
-                            &config,
-                            &ring_buffer,
-                            clock_start,
-                            &mut active_game,
-                            &mut active_capture,
-                        );
+                        active_session = start_game_session(game, &config, &ring_buffer, clock_start);
                     }
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                let now_ms = clock_start.elapsed().as_millis() as u64;
-                if let Some(completed) = chainer.flush(now_ms) {
-                    handle_completed_clip(&completed, &config, &ring_buffer, active_capture.as_ref());
-                }
-                if let Some(handle) = active_capture.take() {
-                    handle.stop();
-                }
-                ring_buffer.lock().expect("ring lock").clear();
-                info!("Shutting down ClutchBox daemon cleanly");
+                info!("Ctrl+C received");
                 break;
             }
         }
     }
 
+    // Clean teardown on exit
+    let now_ms = clock_start.elapsed().as_millis() as u64;
+    if let Some(completed) = chainer.flush(now_ms) {
+        handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref());
+    }
+    if let Some(session) = active_session.take() {
+        session.stop();
+    }
+    ring_buffer.lock().expect("ring lock").clear();
+    info!("ClutchBox daemon shut down cleanly");
+
     Ok(())
 }
 
-fn start_game_capture(
+fn install_cs2_gsi_cli(config: &AppConfig) -> Result<()> {
+    let steam_roots = diagnose::discover_steam_roots();
+    match steam_gsi::find_cs2_cfg_dir(&steam_roots) {
+        Some(cfg_dir) => {
+            let installed = steam_gsi::install_gsi_cfg_into(
+                &cfg_dir,
+                config.cs2.gsi_port,
+                &config.cs2.gsi_token,
+            )?;
+            info!(path = %installed.display(), "Installed CS2 GSI config");
+            println!("Installed CS2 GSI config at: {}", installed.display());
+            println!("Restart CS2 if it is already running.");
+            Ok(())
+        }
+        None => {
+            anyhow::bail!(
+                "Could not locate Counter-Strike 2 cfg directory automatically. Searched: {steam_roots:?}"
+            );
+        }
+    }
+}
+
+fn open_in_shell(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+fn launch_viewer_companion() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let viewer_name = if cfg!(windows) {
+        "clutchbox-viewer.exe"
+    } else {
+        "clutchbox-viewer"
+    };
+    let viewer_path = dir.join(viewer_name);
+    if viewer_path.exists() {
+        let _ = std::process::Command::new(viewer_path).spawn();
+    } else {
+        warn!(
+            expected = %viewer_path.display(),
+            "Clip Viewer executable not found yet (Stage 4)"
+        );
+    }
+}
+
+fn start_game_session(
     game: GameKind,
     config: &AppConfig,
     ring_buffer: &Arc<Mutex<RamRingBuffer>>,
     clock_start: Instant,
-    active_game: &mut Option<GameKind>,
-    active_capture: &mut Option<CaptureHandle>,
-) {
+) -> Option<ActiveSession> {
     let scaling = match game {
         GameKind::Cs2 => config.cs2.scaling,
         GameKind::Lol => config.lol.scaling,
     };
     let opts = CaptureOptions::from_config(config, scaling);
     match start_capture_session(opts, Arc::clone(ring_buffer), clock_start) {
-        Ok(handle) => {
+        Ok(video) => {
+            let audio = start_audio_capture(
+                &config.audio,
+                Some(game),
+                Arc::clone(ring_buffer),
+                clock_start,
+            );
             info!(
                 game = game.display_name(),
-                encoder = %handle.info.encoder_name,
-                hw = handle.info.hardware_accelerated,
+                encoder = %video.info.encoder_name,
+                hw = video.info.hardware_accelerated,
                 scaling = scaling.label(),
-                "Active GPU capture + RAM ring buffer started"
+                audio_tracks = audio.active_tracks.len(),
+                "Active GPU + multi-track audio capture started"
             );
-            *active_game = Some(game);
-            *active_capture = Some(handle);
+            Some(ActiveSession { game, video, audio })
         }
         Err(err) => {
             error!(?err, game = game.display_name(), "Failed to start GPU capture session");
+            None
         }
     }
 }
@@ -320,7 +413,7 @@ fn handle_completed_clip(
     clip: &CompletedClipRequest,
     config: &AppConfig,
     ring_buffer: &Arc<Mutex<RamRingBuffer>>,
-    capture: Option<&CaptureHandle>,
+    session: Option<&ActiveSession>,
 ) {
     let marker_summary: Vec<String> = clip
         .markers
@@ -347,9 +440,20 @@ fn handle_completed_clip(
     };
 
     let (width, height, fps) = config.video.preset.dimensions_and_fps();
-    let codec = capture
-        .map(|c| c.info.codec_name.clone())
+    let codec = session
+        .map(|s| s.video.info.codec_name.clone())
         .unwrap_or_else(|| "H.264".into());
+    let audio_tracks = session
+        .map(|s| {
+            s.audio
+                .active_tracks
+                .iter()
+                .filter(|t| snapshot.audio_tracks.contains_key(&t.track_index))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
     let actual_duration_ms = snapshot
         .actual_end_us
         .saturating_sub(snapshot.actual_start_us)
@@ -365,7 +469,7 @@ fn handle_completed_clip(
         height,
         fps,
         codec,
-        audio_tracks: vec![], // Populated in Stage 3 (WASAPI Process Loopback)
+        audio_tracks,
         markers: clip.markers.clone(),
     };
 
@@ -374,17 +478,27 @@ fn handle_completed_clip(
         .clips_dir
         .join(clip.game.folder_name())
         .join(clip.suggested_filename());
+    let audio_bps = config.audio.track_bitrate_kbps.saturating_mul(1000);
     let play_chime = config.general.play_sound_on_clip;
 
     tokio::task::spawn_blocking(move || {
-        match write_h264_mp4_and_sidecar(&out_path, &snapshot, width, height, fps, &metadata) {
+        match write_h264_mp4_and_sidecar(
+            &out_path,
+            &snapshot,
+            width,
+            height,
+            fps,
+            audio_bps,
+            &metadata,
+        ) {
             Ok((mp4_file, json_file)) => {
                 info!(
                     mp4 = %mp4_file.display(),
                     sidecar = %json_file.display(),
-                    packets = snapshot.video_packets.len(),
+                    video_packets = snapshot.video_packets.len(),
+                    audio_tracks = snapshot.audio_tracks.len(),
                     duration_secs = format!("{:.1}", actual_duration_ms as f64 / 1000.0),
-                    "Saved clip to disk"
+                    "Saved multi-track clip to disk"
                 );
                 if play_chime {
                     play_clip_chime();
@@ -404,28 +518,36 @@ async fn run_record_test(config: &AppConfig, secs: u64, scaling: ScalingMode) ->
     let clock_start = Instant::now();
 
     let opts = CaptureOptions::from_config(config, scaling);
-    let handle = start_capture_session(opts, Arc::clone(&ring_buffer), clock_start)?;
+    let video = start_capture_session(opts, Arc::clone(&ring_buffer), clock_start)?;
+    let audio = start_audio_capture(&config.audio, None, Arc::clone(&ring_buffer), clock_start);
 
-    println!("=== ClutchBox Stage 2 Record Test ===");
+    println!("=== ClutchBox Stage 3 Record Test ===");
     println!(
         "Encoder : {} (HW: {})",
-        handle.info.encoder_name, handle.info.hardware_accelerated
+        video.info.encoder_name, video.info.hardware_accelerated
     );
     println!("Target  : {}x{} @ {} FPS | Scaling: {}", width, height, fps, scaling.label());
+    println!(
+        "Audio   : {} track(s) configured ({} kbps AAC)",
+        audio.active_tracks.len(),
+        config.audio.track_bitrate_kbps
+    );
     println!("Recording {secs}s into RAM ring buffer...");
 
     tokio::time::sleep(Duration::from_secs(secs)).await;
 
-    let (frames, packets, keyframes) = handle.counters.snapshot();
+    let (frames, packets, keyframes) = video.counters.snapshot();
     let ram_mib = {
         let rb = ring_buffer.lock().expect("ring lock");
         rb.current_bytes() as f64 / (1024.0 * 1024.0)
     };
-    let codec_name = handle.info.codec_name.clone();
-    handle.stop();
+    let codec_name = video.info.codec_name.clone();
+    let active_tracks = audio.active_tracks.clone();
+    audio.stop();
+    video.stop();
 
     println!(
-        "Captured: {frames} frames | Encoded: {packets} packets ({keyframes} keyframes) | Ring RAM: {ram_mib:.2} MiB"
+        "Captured: {frames} frames | Encoded: {packets} video packets ({keyframes} keyframes) | Ring RAM: {ram_mib:.2} MiB"
     );
 
     let snap = {
@@ -445,6 +567,10 @@ async fn run_record_test(config: &AppConfig, secs: u64, scaling: ScalingMode) ->
                 .clips_dir
                 .join("Test")
                 .join(format!("Test_{ts}_{secs}s.mp4"));
+            let present_tracks = active_tracks
+                .into_iter()
+                .filter(|t| snapshot.audio_tracks.contains_key(&t.track_index))
+                .collect();
             let meta = ClipMetadata {
                 version: 1,
                 game: GameKind::Cs2,
@@ -455,7 +581,7 @@ async fn run_record_test(config: &AppConfig, secs: u64, scaling: ScalingMode) ->
                 height,
                 fps,
                 codec: codec_name,
-                audio_tracks: vec![],
+                audio_tracks: present_tracks,
                 markers: vec![ClipMarker {
                     offset_ms: 0,
                     kind: EventKind::ManualReplay,
@@ -463,8 +589,14 @@ async fn run_record_test(config: &AppConfig, secs: u64, scaling: ScalingMode) ->
                     detail: Some(scaling.label().into()),
                 }],
             };
+            let audio_bps = config.audio.track_bitrate_kbps.saturating_mul(1000);
             let (mp4_file, json_file) =
-                write_h264_mp4_and_sidecar(&mp4_path, &snapshot, width, height, fps, &meta)?;
+                write_h264_mp4_and_sidecar(&mp4_path, &snapshot, width, height, fps, audio_bps, &meta)?;
+            println!(
+                "Audio tracks muxed: {} ({:?})",
+                snapshot.audio_tracks.len(),
+                snapshot.audio_tracks.keys().collect::<Vec<_>>()
+            );
             println!("Saved MP4    : {}", mp4_file.display());
             println!("Saved Sidecar: {}", json_file.display());
         }
