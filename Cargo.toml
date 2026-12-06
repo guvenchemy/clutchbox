@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/clutchbox-core",
     "crates/clutchbox-games",
+    "crates/clutchbox-capture",
     "crates/clutchbox-daemon",
 ]
 

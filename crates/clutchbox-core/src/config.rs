@@ -269,12 +269,33 @@ impl AudioConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScalingMode {
+    /// Stretches ANY input aspect ratio (4:3, 1:1, 5:4, 16:10, etc.) to fill the output resolution with zero black bars.
+    StretchToFill,
+    /// Preserves the exact source aspect ratio with centered black bars (letterbox / pillarbox).
+    FitLetterbox,
+    /// Preserves aspect ratio by cropping overflow edges to fill the output resolution (useful for 21:9 -> 16:9).
+    CropToFill,
+}
+
+impl ScalingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StretchToFill => "Stretch to Fill (4:3 / 1:1 / 16:10 -> Full)",
+            Self::FitLetterbox => "Fit (Keep Aspect Ratio / Letterbox)",
+            Self::CropToFill => "Crop to Fill",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Cs2Config {
     pub enabled: bool,
-    /// GPU-side stretch from 4:3 (e.g. 1280x960) to 16:9 (1920x1080) with zero black bars.
-    pub stretch_to_16_9: bool,
+    /// How non-16:9 resolutions (4:3, 1:1, 5:4, 16:10, etc.) are scaled on GPU before encoding.
+    pub scaling: ScalingMode,
     pub gsi_port: u16,
     pub gsi_token: String,
     pub events: Cs2EventConfig,
@@ -284,7 +305,7 @@ impl Default for Cs2Config {
     fn default() -> Self {
         Self {
             enabled: true,
-            stretch_to_16_9: true,
+            scaling: ScalingMode::StretchToFill,
             gsi_port: 47321,
             gsi_token: "clutchbox_local_token".to_string(),
             events: Cs2EventConfig::default(),
@@ -340,6 +361,8 @@ impl Default for Cs2EventConfig {
 #[serde(default)]
 pub struct LolConfig {
     pub enabled: bool,
+    /// How non-16:9 resolutions (16:10, 21:9, etc.) are scaled on GPU before encoding.
+    pub scaling: ScalingMode,
     pub poll_interval_ms: u64,
     pub events: LolEventConfig,
 }
@@ -348,6 +371,7 @@ impl Default for LolConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            scaling: ScalingMode::FitLetterbox,
             poll_interval_ms: 500,
             events: LolEventConfig::default(),
         }
@@ -453,7 +477,8 @@ mod tests {
         let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize");
         assert_eq!(cfg, decoded);
         assert_eq!(decoded.video.preset, VideoPreset::P1080F60);
-        assert!(decoded.cs2.stretch_to_16_9);
+        assert_eq!(decoded.cs2.scaling, ScalingMode::StretchToFill);
+        assert_eq!(decoded.lol.scaling, ScalingMode::FitLetterbox);
     }
 
     #[test]

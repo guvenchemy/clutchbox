@@ -8,12 +8,14 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
+clutchbox-capture = { path = "../clutchbox-capture" }
 clutchbox-core = { path = "../clutchbox-core" }
 clutchbox-games = { path = "../clutchbox-games" }
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

@@ -64,8 +64,10 @@ pub fn run_diagnostics(config: &AppConfig, config_path: &Path) -> String {
     );
     let _ = writeln!(
         out,
-        "CS2 4:3->16:9 stretch: {} | GSI port: {}",
-        config.cs2.stretch_to_16_9, config.cs2.gsi_port
+        "CS2 scaling : {} | LoL scaling: {} | GSI port: {}",
+        config.cs2.scaling.label(),
+        config.lol.scaling.label(),
+        config.cs2.gsi_port
     );
 
     let steam_roots = discover_steam_roots();
