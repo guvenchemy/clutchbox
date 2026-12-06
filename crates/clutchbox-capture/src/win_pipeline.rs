@@ -10,10 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
-use windows::core::{Interface, GUID, PWSTR};
-use windows::Win32::Foundation::{
-    HMODULE, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, RECT,
-};
+use windows::core::{Interface, GUID, HRESULT, PWSTR, VARIANT};
+use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -35,7 +33,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample,
@@ -55,11 +53,12 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Variant::VARIANT;
 
 const NV12_POOL_SIZE: usize = 4;
 
-// Standard Microsoft Media Foundation event / CodecAPI constants (mfobjects.h / codecapi.h).
+// Standard Microsoft Media Foundation HRESULT / event / CodecAPI constants (mferror.h / mfobjects.h / codecapi.h).
+const MF_E_NO_EVENTS_AVAILABLE: HRESULT = HRESULT(0xC00D3E8C_u32 as i32);
+const MF_E_TRANSFORM_NEED_MORE_INPUT: HRESULT = HRESULT(0xC00D6D72_u32 as i32);
 const ME_TRANSFORM_NEED_INPUT: u32 = 600;
 const ME_TRANSFORM_HAVE_OUTPUT: u32 = 601;
 const MF_EVENT_FLAG_NO_WAIT_VAL: u32 = 1;
@@ -672,8 +671,7 @@ impl Pipeline {
                 .DuplicateOutput(&device)
                 .context("IDXGIOutput1::DuplicateOutput failed")?;
 
-            let mut dupl_desc = DXGI_OUTDUPL_DESC::default();
-            dupl.GetDesc(&mut dupl_desc);
+            let dupl_desc = dupl.GetDesc();
             let src_w = dupl_desc.ModeDesc.Width.max(1);
             let src_h = dupl_desc.ModeDesc.Height.max(1);
 
@@ -828,8 +826,7 @@ impl Pipeline {
         unsafe {
             match self.output1.DuplicateOutput(&self.device) {
                 Ok(dupl) => {
-                    let mut desc = DXGI_OUTDUPL_DESC::default();
-                    dupl.GetDesc(&mut desc);
+                    let desc = dupl.GetDesc();
                     let src_w = desc.ModeDesc.Width.max(1);
                     let src_h = desc.ModeDesc.Height.max(1);
                     if src_w != self.scaler.src_w || src_h != self.scaler.src_h {
