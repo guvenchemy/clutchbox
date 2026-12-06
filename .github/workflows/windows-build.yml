@@ -18,18 +18,37 @@ jobs:
       - name: Install Rust toolchain (MSVC)
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo dependencies
+      - name: Cache Cargo dependencies (workspace)
         uses: Swatinem/rust-cache@v2
+
+      - name: Cache Cargo dependencies (viewer)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/clutchbox-viewer/src-tauri
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
 
+      - name: Run Viewer unit tests
+        run: cargo test --manifest-path apps/clutchbox-viewer/src-tauri/Cargo.toml
+
       - name: Build release clutchbox-daemon.exe
         run: cargo build --release -p clutchbox-daemon
 
-      - name: Upload Windows binary artifact
+      - name: Build release clutchbox-viewer.exe
+        run: cargo build --release --manifest-path apps/clutchbox-viewer/src-tauri/Cargo.toml
+
+      - name: Stage Windows release bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/windows-x86_64 | Out-Null
+          Copy-Item target/release/clutchbox-daemon.exe dist/windows-x86_64/
+          Copy-Item apps/clutchbox-viewer/src-tauri/target/release/clutchbox-viewer.exe dist/windows-x86_64/
+          Copy-Item README.md dist/windows-x86_64/
+
+      - name: Upload Windows binaries artifact
         uses: actions/upload-artifact@v4
         with:
-          name: clutchbox-daemon-windows-x86_64
-          path: target/release/clutchbox-daemon.exe
+          name: clutchbox-windows-x86_64
+          path: dist/windows-x86_64/*
           if-no-files-found: error

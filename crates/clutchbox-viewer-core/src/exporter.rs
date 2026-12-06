@@ -1,0 +1,475 @@
+use crate::library::resolve_clip_path;
+use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use clutchbox_core::clip_meta::AudioTrackMeta;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioMixTrack {
+    pub track_index: u8,
+    pub gain: f32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrimExportRequest {
+    pub clip_id: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub tracks: Vec<AudioMixTrack>,
+    pub reencode_video: bool,
+    pub output_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrimExportResult {
+    pub output_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewAudioTrack {
+    pub track_index: u8,
+    pub name: String,
+    pub filename: String,
+}
+
+/// Locates `ffmpeg` next to the running executable first, then falls back to `PATH`.
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Builds the `ffmpeg` CLI argument list for trimming and optionally mixing multi-track audio.
+pub fn build_ffmpeg_trim_mix_args(
+    input: &Path,
+    output: &Path,
+    req: &TrimExportRequest,
+) -> Result<Vec<String>> {
+    if !req.start_secs.is_finite()
+        || !req.end_secs.is_finite()
+        || req.start_secs < 0.0
+        || req.end_secs <= req.start_secs
+    {
+        bail!(
+            "invalid trim time range: start={} end={}",
+            req.start_secs,
+            req.end_secs
+        );
+    }
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-ss".to_string(),
+        format!("{:.3}", req.start_secs),
+        "-to".to_string(),
+        format!("{:.3}", req.end_secs),
+        "-i".to_string(),
+        input.to_string_lossy().into_owned(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
+    ];
+
+    if req.reencode_video {
+        args.extend([
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-preset".to_string(),
+            "veryfast".to_string(),
+            "-crf".to_string(),
+            "18".to_string(),
+            "-pix_fmt".to_string(),
+            "yuv420p".to_string(),
+        ]);
+    } else {
+        args.extend(["-c:v".to_string(), "copy".to_string()]);
+    }
+
+    if req.tracks.is_empty() {
+        args.extend([
+            "-map".to_string(),
+            "0:a?".to_string(),
+            "-c:a".to_string(),
+            "copy".to_string(),
+        ]);
+    } else {
+        let active: Vec<&AudioMixTrack> = req
+            .tracks
+            .iter()
+            .filter(|t| !t.muted && t.gain.is_finite() && t.gain > 0.001)
+            .collect();
+
+        match active.len() {
+            0 => {
+                args.push("-an".to_string());
+            }
+            1 => {
+                let t = active[0];
+                let filter = format!("[0:a:{}]volume={:.3}[aout]", t.track_index, t.gain);
+                args.extend([
+                    "-filter_complex".to_string(),
+                    filter,
+                    "-map".to_string(),
+                    "[aout]".to_string(),
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-b:a".to_string(),
+                    "192k".to_string(),
+                ]);
+            }
+            n => {
+                let mut filter = String::new();
+                let mut mix_inputs = String::new();
+                for (k, t) in active.iter().enumerate() {
+                    let _ = write!(
+                        filter,
+                        "[0:a:{}]volume={:.3}[a{k}];",
+                        t.track_index, t.gain
+                    );
+                    let _ = write!(mix_inputs, "[a{k}]");
+                }
+                let _ = write!(
+                    filter,
+                    "{mix_inputs}amix=inputs={n}:duration=longest:normalize=0[aout]"
+                );
+
+                args.extend([
+                    "-filter_complex".to_string(),
+                    filter,
+                    "-map".to_string(),
+                    "[aout]".to_string(),
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-b:a".to_string(),
+                    "192k".to_string(),
+                ]);
+            }
+        }
+    }
+
+    args.extend([
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        output.to_string_lossy().into_owned(),
+    ]);
+
+    Ok(args)
+}
+
+/// Safely resolves the source clip, trims/mixes it via `ffmpeg`, and writes into `clips_dir/Exports/`.
+pub fn export_trimmed_clip(clips_dir: &Path, req: &TrimExportRequest) -> Result<TrimExportResult> {
+    let input_path = resolve_clip_path(clips_dir, &req.clip_id)?;
+    let ffmpeg = find_ffmpeg()
+        .context("ffmpeg executable not found next to app binary or on PATH")?;
+
+    let exports_dir = clips_dir.join("Exports");
+    fs::create_dir_all(&exports_dir)
+        .with_context(|| format!("failed to create Exports directory {}", exports_dir.display()))?;
+
+    let filename = build_export_filename(&input_path, req.output_name.as_deref());
+    let output_path = exports_dir.join(&filename);
+
+    let args = build_ffmpeg_trim_mix_args(&input_path, &output_path, req)?;
+    let output = Command::new(&ffmpeg)
+        .args(&args)
+        .output()
+        .with_context(|| format!("failed to invoke ffmpeg at {}", ffmpeg.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ffmpeg trim/export failed ({}): {}", output.status, stderr.trim());
+    }
+
+    let size_bytes = fs::metadata(&output_path)
+        .with_context(|| format!("exported file missing at {}", output_path.display()))?
+        .len();
+
+    Ok(TrimExportResult {
+        output_path: output_path.to_string_lossy().into_owned(),
+        size_bytes,
+    })
+}
+
+/// Extracts each discrete audio track of a clip into `cache_dir` as `.m4a` files for synchronized
+/// multi-track playback in the viewer. Skips extraction when a cached `.m4a` is newer than the `.mp4`.
+pub fn extract_preview_audio_tracks(
+    clips_dir: &Path,
+    cache_dir: &Path,
+    clip_id: &str,
+    track_metas: &[AudioTrackMeta],
+) -> Result<Vec<PreviewAudioTrack>> {
+    let input_path = resolve_clip_path(clips_dir, clip_id)?;
+    fs::create_dir_all(cache_dir)
+        .with_context(|| format!("failed to create audio cache directory {}", cache_dir.display()))?;
+
+    let clip_hash = stable_clip_hash(clip_id);
+    let input_mtime = fs::metadata(&input_path).and_then(|m| m.modified()).ok();
+    let mut ffmpeg_bin: Option<PathBuf> = None;
+    let mut results = Vec::with_capacity(track_metas.len());
+
+    for (pos, meta) in track_metas.iter().enumerate() {
+        let filename = format!("{clip_hash}_track_{pos}.m4a");
+        let cached_path = cache_dir.join(&filename);
+
+        let cache_fresh = match (fs::metadata(&cached_path), input_mtime) {
+            (Ok(cache_meta), Some(in_time)) => {
+                cache_meta.len() > 0
+                    && cache_meta
+                        .modified()
+                        .is_ok_and(|cache_time| cache_time >= in_time)
+            }
+            (Ok(cache_meta), None) => cache_meta.len() > 0,
+            _ => false,
+        };
+
+        if !cache_fresh {
+            let ffmpeg = match &ffmpeg_bin {
+                Some(path) => path.clone(),
+                None => {
+                    let found = find_ffmpeg()
+                        .context("ffmpeg executable not found next to app binary or on PATH")?;
+                    ffmpeg_bin = Some(found.clone());
+                    found
+                }
+            };
+
+            let stream_spec = format!("0:a:{pos}");
+            let output = Command::new(&ffmpeg)
+                .args(["-y", "-i"])
+                .arg(&input_path)
+                .args(["-vn", "-map", &stream_spec, "-c:a", "copy"])
+                .arg(&cached_path)
+                .output()
+                .with_context(|| format!("failed to invoke ffmpeg at {}", ffmpeg.display()))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "ffmpeg failed extracting preview track {pos} ({}): {}",
+                    meta.name,
+                    stderr.trim()
+                );
+            }
+        }
+
+        results.push(PreviewAudioTrack {
+            track_index: pos as u8,
+            name: meta.name.clone(),
+            filename,
+        });
+    }
+
+    Ok(results)
+}
+
+fn build_export_filename(input_path: &Path, requested_name: Option<&str>) -> String {
+    if let Some(raw) = requested_name {
+        let sanitized: String = raw
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+                _ => c,
+            })
+            .collect();
+        let trimmed = sanitized.trim_matches('.').trim();
+        if !trimmed.is_empty() {
+            return if trimmed.to_ascii_lowercase().ends_with(".mp4") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.mp4")
+            };
+        }
+    }
+
+    let stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip");
+    let ts = Utc::now().format("%Y%m%d_%H%M%S");
+    format!("{stem}_trim_{ts}.mp4")
+}
+
+fn stable_clip_hash(clip_id: &str) -> String {
+    // 64-bit FNV-1a deterministic hash across Rust versions and platforms.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in clip_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_req(tracks: Vec<AudioMixTrack>, reencode_video: bool) -> TrimExportRequest {
+        TrimExportRequest {
+            clip_id: "CS2/clip.mp4".to_string(),
+            start_secs: 2.5,
+            end_secs: 12.75,
+            tracks,
+            reencode_video,
+            output_name: None,
+        }
+    }
+
+    #[test]
+    fn builds_single_track_stream_copy_args() {
+        let req = base_req(
+            vec![
+                AudioMixTrack {
+                    track_index: 0,
+                    gain: 1.25,
+                    muted: false,
+                },
+                AudioMixTrack {
+                    track_index: 1,
+                    gain: 1.0,
+                    muted: true,
+                },
+            ],
+            false,
+        );
+
+        let args = build_ffmpeg_trim_mix_args(
+            Path::new("/clips/CS2/clip.mp4"),
+            Path::new("/clips/Exports/out.mp4"),
+            &req,
+        )
+        .unwrap();
+
+        assert_eq!(args[0..7], ["-y", "-ss", "2.500", "-to", "12.750", "-i", "/clips/CS2/clip.mp4"]);
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-filter_complex", "[0:a:0]volume=1.250[aout]"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "[aout]"]));
+        assert!(args.windows(2).any(|w| w == ["-b:a", "192k"]));
+        assert!(args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+        assert_eq!(args.last().unwrap(), "/clips/Exports/out.mp4");
+    }
+
+    #[test]
+    fn builds_three_track_mix_reencode_args() {
+        let req = base_req(
+            vec![
+                AudioMixTrack {
+                    track_index: 0,
+                    gain: 1.0,
+                    muted: false,
+                },
+                AudioMixTrack {
+                    track_index: 1,
+                    gain: 0.75,
+                    muted: false,
+                },
+                AudioMixTrack {
+                    track_index: 2,
+                    gain: 0.5,
+                    muted: false,
+                },
+            ],
+            true,
+        );
+
+        let args = build_ffmpeg_trim_mix_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &req,
+        )
+        .unwrap();
+
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(args.windows(2).any(|w| w == ["-preset", "veryfast"]));
+        assert!(args.windows(2).any(|w| w == ["-crf", "18"]));
+        assert!(args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+
+        let fc_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
+        assert_eq!(
+            args[fc_idx + 1],
+            "[0:a:0]volume=1.000[a0];[0:a:1]volume=0.750[a1];[0:a:2]volume=0.500[a2];[a0][a1][a2]amix=inputs=3:duration=longest:normalize=0[aout]"
+        );
+    }
+
+    #[test]
+    fn builds_all_muted_args() {
+        let req = base_req(
+            vec![
+                AudioMixTrack {
+                    track_index: 0,
+                    gain: 1.0,
+                    muted: true,
+                },
+                AudioMixTrack {
+                    track_index: 1,
+                    gain: 0.0,
+                    muted: false,
+                },
+            ],
+            false,
+        );
+
+        let args = build_ffmpeg_trim_mix_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &req,
+        )
+        .unwrap();
+
+        assert!(args.contains(&"-an".to_string()));
+        assert!(!args.contains(&"-filter_complex".to_string()));
+    }
+
+    #[test]
+    fn preserves_original_audio_when_tracks_empty() {
+        let req = base_req(Vec::new(), false);
+        let args = build_ffmpeg_trim_mix_args(Path::new("in.mp4"), Path::new("out.mp4"), &req).unwrap();
+        assert!(args.windows(2).any(|w| w == ["-map", "0:a?"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "copy"]));
+    }
+
+    #[test]
+    fn rejects_invalid_time_ranges() {
+        let mut req = base_req(Vec::new(), false);
+        req.start_secs = -1.0;
+        assert!(build_ffmpeg_trim_mix_args(Path::new("in.mp4"), Path::new("out.mp4"), &req).is_err());
+
+        req.start_secs = 10.0;
+        req.end_secs = 10.0;
+        assert!(build_ffmpeg_trim_mix_args(Path::new("in.mp4"), Path::new("out.mp4"), &req).is_err());
+
+        req.start_secs = 12.0;
+        req.end_secs = 5.0;
+        assert!(build_ffmpeg_trim_mix_args(Path::new("in.mp4"), Path::new("out.mp4"), &req).is_err());
+
+        req.start_secs = f64::NAN;
+        assert!(build_ffmpeg_trim_mix_args(Path::new("in.mp4"), Path::new("out.mp4"), &req).is_err());
+    }
+}

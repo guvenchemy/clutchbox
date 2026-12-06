@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClutchBox — Klip Stüdyosu</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Navigation Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="5 3 19 12 5 21 5 3"></polygon>
+              <circle cx="19" cy="5" r="2.5" fill="currentColor" stroke="none"></circle>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">Clutch<span class="accent">Box</span></span>
+            <span class="brand-sub">Klip Stüdyosu</span>
+          </div>
+        </div>
+
+        <nav class="nav-tabs" role="tablist" aria-label="Ana sekmeler">
+          <button type="button" class="nav-tab active" data-tab="clips" role="tab" aria-selected="true" id="tab-btn-clips">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+              <path d="M8 21h8"></path>
+              <path d="M12 17v4"></path>
+            </svg>
+            <span>Klipler</span>
+            <span class="tab-count" id="clips-count-badge">0</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="settings" role="tab" aria-selected="false" id="tab-btn-settings">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"></path>
+            </svg>
+            <span>Ayarlar</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <div id="ffmpeg-badge" class="status-pill status-checking" title="FFmpeg durumu kontrol ediliyor">
+          <span class="status-dot"></span>
+          <span id="ffmpeg-badge-text">FFmpeg Kontrolü...</span>
+        </div>
+
+        <button type="button" id="btn-open-folder" class="btn btn-secondary">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span>Klip Klasörünü Aç</span>
+        </button>
+
+        <button type="button" id="btn-refresh" class="btn btn-icon" title="Klipleri ve Sistem Bilgisini Yenile" aria-label="Yenile">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <polyline points="1 20 1 14 7 14"></polyline>
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Content Area -->
+    <main class="main-content">
+      <!-- TAB 1: KLİPLER -->
+      <section id="tab-clips" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-clips">
+        <div class="clips-layout">
+          <!-- Left Sidebar: Filters + Clip List -->
+          <aside class="clips-sidebar">
+            <div class="sidebar-controls">
+              <div class="search-box">
+                <svg class="search-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input type="search" id="clip-search" placeholder="Klip, etiket veya silah ara..." autocomplete="off" />
+              </div>
+
+              <div class="filter-pills" id="game-filter-pills" role="group" aria-label="Oyun filtresi">
+                <button type="button" class="filter-pill active" data-filter="all">Tümü</button>
+                <button type="button" class="filter-pill" data-filter="cs2">CS2</button>
+                <button type="button" class="filter-pill" data-filter="lol">LoL</button>
+                <button type="button" class="filter-pill" data-filter="test">Test</button>
+                <button type="button" class="filter-pill" data-filter="exports">Exports</button>
+              </div>
+            </div>
+
+            <div id="clips-list" class="clips-list">
+              <!-- Rendered dynamically -->
+            </div>
+          </aside>
+
+          <!-- Right Workspace: Player + Timeline + Mixer + Export -->
+          <section class="clip-workspace" id="clip-workspace">
+            <!-- Empty state -->
+            <div id="workspace-empty" class="workspace-empty">
+              <div class="empty-illustration" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M15 10l4.553-2.276A1 1 0 0 1 21 8.618v6.764a1 1 0 0 1-1.447.894L15 14v-4z"></path>
+                  <rect x="3" y="6" width="12" height="12" rx="2"></rect>
+                </svg>
+              </div>
+              <h2>Bir Klip Seçin</h2>
+              <p>Oynatmak, olay işaretçilerine atlamak, ses kanallarını mikslemek ve hızlıca dışa aktarmak için sol listeden bir klip seçin.</p>
+            </div>
+
+            <!-- Active clip editor -->
+            <div id="workspace-editor" class="workspace-editor hidden">
+              <!-- Clip Header -->
+              <div class="clip-header">
+                <div class="clip-header-title">
+                  <span id="active-game-badge" class="game-badge">CS2</span>
+                  <span id="active-tag-badge" class="tag-badge">ACE</span>
+                  <h1 id="active-clip-name" class="clip-title">clip.mp4</h1>
+                </div>
+                <div class="clip-header-meta">
+                  <span id="active-clip-specs" class="meta-chip">1920×1080 · 60 FPS</span>
+                  <span id="active-clip-size" class="meta-chip">0 MB</span>
+                  <span id="active-clip-date" class="meta-chip">—</span>
+                </div>
+              </div>
+
+              <!-- Video Player Surface -->
+              <div class="player-stage" id="player-stage">
+                <video id="player" crossorigin="anonymous" preload="metadata" playsinline></video>
+                <div id="player-click-overlay" class="player-click-overlay" title="Oynat / Duraklat (Boşluk)">
+                  <div id="player-center-badge" class="player-center-badge hidden">
+                    <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor">
+                      <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                    </svg>
+                  </div>
+                </div>
+                <div class="player-hud-shortcuts">
+                  <span><kbd>Boşluk</kbd> Oynat/Duraklat</span>
+                  <span><kbd>J</kbd> / <kbd>L</kbd> ±5 sn</span>
+                  <span><kbd>[</kbd> / <kbd>]</kbd> Kırpma</span>
+                </div>
+              </div>
+
+              <!-- Custom Playback Controls + Timeline/Trim Card -->
+              <div class="studio-card timeline-card">
+                <div class="playback-bar">
+                  <div class="playback-left">
+                    <button type="button" id="btn-play-pause" class="btn btn-primary btn-play" title="Oynat / Duraklat (Boşluk)">
+                      <svg id="icon-play" viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                        <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                      </svg>
+                      <svg id="icon-pause" class="hidden" viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                        <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+                        <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+                      </svg>
+                      <span id="play-pause-label">Oynat</span>
+                    </button>
+
+                    <button type="button" id="btn-nudge-back" class="btn btn-ghost btn-sm" title="5 saniye geri (J)">-5 sn</button>
+                    <button type="button" id="btn-nudge-fwd" class="btn btn-ghost btn-sm" title="5 saniye ileri (L)">+5 sn</button>
+
+                    <div class="time-readout">
+                      <span id="current-time-text">00:00.0</span>
+                      <span class="time-sep">/</span>
+                      <span id="total-time-text">00:00.0</span>
+                    </div>
+                  </div>
+
+                  <div class="playback-right">
+                    <label class="toggle-chip" title="Sadece seçili [Başlangıç, Bitiş] aralığını döngüde oynat">
+                      <input type="checkbox" id="toggle-trim-preview" />
+                      <span class="toggle-chip-dot"></span>
+                      <span>Kırpma Önizleme (Döngü)</span>
+                    </label>
+
+                    <select id="playback-rate-select" class="compact-select" title="Oynatma Hızı">
+                      <option value="0.5">0.5x</option>
+                      <option value="1" selected>1.0x</option>
+                      <option value="1.5">1.5x</option>
+                      <option value="2">2.0x</option>
+                    </select>
+                  </div>
+                </div>
+
+                <!-- Visual Scrub + Event Marker Pins -->
+                <div class="timeline-wrapper">
+                  <div id="scrub-track" class="scrub-track" role="slider" aria-label="Zaman çizelgesi" tabindex="0">
+                    <div id="scrub-dim-left" class="scrub-dim scrub-dim-left"></div>
+                    <div id="scrub-trim-band" class="scrub-trim-band"></div>
+                    <div id="scrub-dim-right" class="scrub-dim scrub-dim-right"></div>
+                    <div id="scrub-played" class="scrub-played"></div>
+                    <div id="marker-pins-layer" class="marker-pins-layer"></div>
+                    <div id="scrub-playhead" class="scrub-playhead"></div>
+                  </div>
+
+                  <!-- Dual Trim Range Sliders -->
+                  <div class="trim-slider-container" aria-label="Kırpma aralığı">
+                    <div class="trim-slider-rail"></div>
+                    <div id="trim-slider-fill" class="trim-slider-fill"></div>
+                    <input type="range" id="trim-start-range" class="trim-range trim-range-start" min="0" max="100" step="0.05" value="0" aria-label="Başlangıç kırpma noktası" />
+                    <input type="range" id="trim-end-range" class="trim-range trim-range-end" min="0" max="100" step="0.05" value="100" aria-label="Bitiş kırpma noktası" />
+                  </div>
+                </div>
+
+                <!-- Trim Numeric Controls & Marker Quick Jumps -->
+                <div class="trim-info-row">
+                  <div class="trim-time-group">
+                    <span class="trim-label">Başlangıç:</span>
+                    <strong id="trim-start-display" class="mono-val">00:00.0</strong>
+                    <button type="button" id="btn-set-trim-start" class="btn btn-xs btn-ghost" title="Geçerli konumu başlangıç yap ([)">Buraya Al</button>
+                  </div>
+
+                  <div class="trim-duration-pill">
+                    <span>Seçili Süre:</span>
+                    <strong id="trim-duration-display" class="mono-val">00:00.0</strong>
+                  </div>
+
+                  <div class="trim-time-group">
+                    <button type="button" id="btn-set-trim-end" class="btn btn-xs btn-ghost" title="Geçerli konumu bitiş yap (])">Buraya Al</button>
+                    <span class="trim-label">Bitiş:</span>
+                    <strong id="trim-end-display" class="mono-val">00:00.0</strong>
+                    <button type="button" id="btn-reset-trim" class="btn btn-xs btn-ghost" title="Tüm klibi seç">Sıfırla</button>
+                  </div>
+                </div>
+
+                <div id="marker-chips-row" class="marker-chips-row hidden"></div>
+              </div>
+
+              <!-- Live 3-Track Audio Mixer -->
+              <div class="studio-card mixer-card">
+                <div class="card-header-inline">
+                  <div>
+                    <h3>Canlı 3 Kanallı Ses Mikseri</h3>
+                    <p class="card-subtitle">Önizleme ve dışa aktarım sırasında Oyun, Discord/İletişim ve Mikrofon seviyelerini ayrı ayrı ayarlayın.</p>
+                  </div>
+                  <span id="mixer-mode-badge" class="meta-chip">Hazırlanıyor...</span>
+                </div>
+
+                <div id="mixer-fallback-banner" class="info-banner hidden">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="10"></circle>
+                    <line x1="12" y1="16" x2="12" y2="12"></line>
+                    <line x1="12" y1="8" x2="12.01" y2="8"></line>
+                  </svg>
+                  <span id="mixer-fallback-text">Çok kanallı önizleme kullanılamıyor, standart video sesi aktif.</span>
+                </div>
+
+                <div id="mixer-tracks-grid" class="mixer-tracks-grid">
+                  <!-- Dynamically populated -->
+                </div>
+              </div>
+
+              <!-- Actions / Export / Delete Bar -->
+              <div class="studio-card actions-card">
+                <label class="checkbox-field export-reencode-label">
+                  <input type="checkbox" id="chk-reencode-video" />
+                  <span>
+                    <strong>Tam kare hassas kırpma (yeniden kodla)</strong>
+                    <small>Kapalıyken anında kayıpsız stream copy uygulanır; özel ses miksajı varsa ses yeniden kodlanır.</small>
+                  </span>
+                </label>
+
+                <div class="actions-buttons">
+                  <div id="delete-inline-group" class="delete-inline-group">
+                    <button type="button" id="btn-delete-clip" class="btn btn-danger-outline">
+                      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                        <polyline points="3 6 5 6 21 6"></polyline>
+                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                        <path d="M10 11v6"></path>
+                        <path d="M14 11v6"></path>
+                      </svg>
+                      <span>Klibi Sil</span>
+                    </button>
+                    <div id="delete-confirm-box" class="delete-confirm-box hidden">
+                      <span>Emin misiniz?</span>
+                      <button type="button" id="btn-delete-confirm" class="btn btn-danger btn-sm">Evet, Sil</button>
+                      <button type="button" id="btn-delete-cancel" class="btn btn-ghost btn-sm">İptal</button>
+                    </div>
+                  </div>
+
+                  <button type="button" id="btn-export-clip" class="btn btn-primary btn-export">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                      <polyline points="7 10 12 15 17 10"></polyline>
+                      <line x1="12" y1="15" x2="12" y2="3"></line>
+                    </svg>
+                    <span id="btn-export-label">Kırp ve Dışa Aktar (.mp4)</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- TAB 2: AYARLAR -->
+      <section id="tab-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-settings">
+        <div class="settings-scroll">
+          <div class="settings-container">
+            <div class="settings-top-header">
+              <div>
+                <h2>ClutchBox Yapılandırması</h2>
+                <p class="settings-path-text">Dosya: <code id="settings-config-path">—</code></p>
+              </div>
+              <div class="ram-estimator-badge" id="ram-estimator-badge" title="Seçili video, ses ve ön kayıt tamponu ayarlarına göre tahmini RAM kullanımı">
+                <span class="ram-label">Tahmini RAM Tamponu</span>
+                <strong id="ram-estimator-value" class="ram-value">— MiB</strong>
+              </div>
+            </div>
+
+            <form id="settings-form" class="settings-grid" autocomplete="off">
+              <!-- Card 1: Genel -->
+              <div class="studio-card settings-card">
+                <div class="settings-card-head">
+                  <h3>Genel</h3>
+                  <span class="card-tag">general</span>
+                </div>
+                <div class="form-stack">
+                  <label class="form-field">
+                    <span>Klip Klasörü (<code>clips_dir</code>)</span>
+                    <input type="text" id="cfg-general-clips-dir" placeholder="C:\Users\...\Videos\ClutchBox" />
+                  </label>
+                  <label class="switch-row">
+                    <span>
+                      <strong>Klip alındığında ses çal</strong>
+                      <small>Otomatik veya manuel klip kaydedildiğinde kısa bildirim sesi çalar.</small>
+                    </span>
+                    <input type="checkbox" id="cfg-general-play-sound" class="toggle-switch" />
+                  </label>
+                  <label class="switch-row">
+                    <span>
+                      <strong>Windows ile başlat</strong>
+                      <small>Oturum açıldığında ClutchBox arka plan servisini başlatır.</small>
+                    </span>
+                    <input type="checkbox" id="cfg-general-start-windows" class="toggle-switch" />
+                  </label>
+                </div>
+              </div>
+
+              <!-- Card 2: Video & Ölçekleme -->
+              <div class="studio-card settings-card">
+                <div class="settings-card-head">
+                  <h3>Video &amp; Ölçekleme</h3>
+                  <span class="card-tag">video + scaling</span>
+                </div>
+                <div class="form-grid-2">
+                  <label class="form-field">
+                    <span>Çözünürlük &amp; FPS (<code>preset</code>)</span>
+                    <select id="cfg-video-preset">
+                      <option value="p720_f30">720p · 30 FPS (5 Mbps)</option>
+                      <option value="p720_f60">720p · 60 FPS (8 Mbps)</option>
+                      <option value="p1080_f30">1080p · 30 FPS (10 Mbps)</option>
+                      <option value="p1080_f60">1080p · 60 FPS (16 Mbps)</option>
+                      <option value="p1080_f120">1080p · 120 FPS (28 Mbps)</option>
+                      <option value="p1440_f30">1440p · 30 FPS (16 Mbps)</option>
+                      <option value="p1440_f60">1440p · 60 FPS (24 Mbps)</option>
+                      <option value="p2160_f30">4K (2160p) · 30 FPS (32 Mbps)</option>
+                      <option value="p2160_f60">4K (2160p) · 60 FPS (48 Mbps)</option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>Video Kodlayıcı (<code>codec</code>)</span>
+                    <select id="cfg-video-codec">
+                      <option value="auto">Otomatik (GPU'ya göre HEVC / H.264)</option>
+                      <option value="h264">H.264 (Maksimum Uyumluluk)</option>
+                      <option value="hevc">HEVC / H.265 (Daha Küçük Boyut)</option>
+                      <option value="av1">AV1 (Yeni Nesil GPU)</option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>Özel Bitrate (Mbps, opsiyonel)</span>
+                    <input type="number" id="cfg-video-bitrate" min="1" max="150" step="0.5" placeholder="Otomatik (önerilen)" />
+                  </label>
+
+                  <label class="form-field">
+                    <span>Keyframe Aralığı (sn)</span>
+                    <input type="number" id="cfg-video-keyframe" min="1" max="10" step="1" />
+                  </label>
+
+                  <label class="form-field">
+                    <span>CS2 Ölçekleme (<code>cs2.scaling</code>)</span>
+                    <select id="cfg-cs2-scaling">
+                      <option value="stretch_to_fill">Stretch to Fill (4:3 / 16:10 siyah bar yok)</option>
+                      <option value="fit_letterbox">Fit / Letterbox (Oranı Koru)</option>
+                      <option value="crop_to_fill">Crop to Fill (Kırparak Doldur)</option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>LoL Ölçekleme (<code>lol.scaling</code>)</span>
+                    <select id="cfg-lol-scaling">
+                      <option value="stretch_to_fill">Stretch to Fill (Tam Doldur)</option>
+                      <option value="fit_letterbox">Fit / Letterbox (Oranı Koru)</option>
+                      <option value="crop_to_fill">Crop to Fill (Kırparak Doldur)</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Card 3: Klip & Zincirleme -->
+              <div class="studio-card settings-card">
+                <div class="settings-card-head">
+                  <h3>Klip &amp; Zincirleme</h3>
+                  <span class="card-tag">clipping</span>
+                </div>
+                <div class="form-grid-2">
+                  <label class="form-field">
+                    <span>Olay Öncesi Süre (<code>pre_roll_secs</code>)</span>
+                    <input type="number" id="cfg-clip-preroll" min="1" max="60" step="1" />
+                  </label>
+
+                  <label class="form-field">
+                    <span>Olay Sonrası Süre (<code>post_roll_secs</code>)</span>
+                    <input type="number" id="cfg-clip-postroll" min="1" max="60" step="1" />
+                  </label>
+
+                  <label class="form-field">
+                    <span>Zincirleme Penceresi (<code>chain_window_secs</code>)</span>
+                    <input type="number" id="cfg-clip-chain" min="0" max="60" step="1" />
+                  </label>
+
+                  <label class="form-field">
+                    <span>Maksimum Klip Süresi (<code>max_clip_secs</code>)</span>
+                    <input type="number" id="cfg-clip-max" min="10" max="300" step="1" />
+                  </label>
+
+                  <label class="form-field">
+                    <span>Manuel Anlık Tekrar (30–60 sn)</span>
+                    <div class="range-with-number">
+                      <input type="range" id="cfg-clip-manual-range" min="30" max="60" step="1" />
+                      <input type="number" id="cfg-clip-manual" min="10" max="180" step="1" class="narrow-num" />
+                    </div>
+                  </label>
+
+                  <label class="form-field">
+                    <span>Manuel Kısayol (<code>manual_hotkey</code>)</span>
+                    <input type="text" id="cfg-clip-hotkey" placeholder="Alt+F10" />
+                  </label>
+                </div>
+              </div>
+
+              <!-- Card 4: Ses Kanalları (Sonar'sız WASAPI) -->
+              <div class="studio-card settings-card">
+                <div class="settings-card-head">
+                  <h3>Ses Kanalları (Sonar'sız WASAPI)</h3>
+                  <span class="card-tag">audio</span>
+                </div>
+                <div class="form-stack">
+                  <label class="switch-row">
+                    <span>
+                      <strong>Kanal 1: Oyun Sesi</strong>
+                      <small>Aktif oyunun sesini ayrı AAC kanalına kaydeder (<code>game_track_enabled</code>).</small>
+                    </span>
+                    <input type="checkbox" id="cfg-audio-game-enabled" class="toggle-switch" />
+                  </label>
+
+                  <div class="sub-group">
+                    <label class="switch-row">
+                      <span>
+                        <strong>Kanal 2: İletişim / Discord</strong>
+                        <small>Belirtilen iletişim uygulamasını Process Loopback ile yakalar.</small>
+                      </span>
+                      <input type="checkbox" id="cfg-audio-comms-enabled" class="toggle-switch" />
+                    </label>
+                    <label class="form-field inline-indent">
+                      <span>İletişim Uygulaması (<code>comms_process_name</code>)</span>
+                      <input type="text" id="cfg-audio-comms-process" placeholder="Discord.exe" />
+                    </label>
+                  </div>
+
+                  <div class="sub-group">
+                    <label class="switch-row">
+                      <span>
+                        <strong>Kanal 3: Mikrofon</strong>
+                        <small>Mikrofon girişini ayrı AAC kanalına kaydeder.</small>
+                      </span>
+                      <input type="checkbox" id="cfg-audio-mic-enabled" class="toggle-switch" />
+                    </label>
+                    <div class="form-grid-2 inline-indent">
+                      <label class="form-field">
+                        <span>Mikrofon Cihazı (<code>mic_device_name</code>)</span>
+                        <select id="cfg-audio-mic-device">
+                          <option value="">Varsayılan Mikrofon</option>
+                        </select>
+                      </label>
+                      <label class="form-field">
+                        <span>Kanal Bitrate (<code>track_bitrate_kbps</code>)</span>
+                        <select id="cfg-audio-bitrate">
+                          <option value="96">96 kbps</option>
+                          <option value="128">128 kbps</option>
+                          <option value="160">160 kbps</option>
+                          <option value="192">192 kbps</option>
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Card 5: CS2 Olayları -->
+              <div class="studio-card settings-card settings-card-wide">
+                <div class="settings-card-head">
+                  <div class="head-with-switch">
+                    <h3>Counter-Strike 2 Olayları</h3>
+                    <label class="switch-inline">
+                      <input type="checkbox" id="cfg-cs2-enabled" class="toggle-switch" />
+                      <span>Aktif</span>
+                    </label>
+                  </div>
+                  <div class="gsi-toolbar">
+                    <span id="cs2-gsi-status" class="meta-chip">GSI Durumu: —</span>
+                    <button type="button" id="btn-install-cs2-gsi" class="btn btn-secondary btn-sm">CS2 GSI Kur / Onar</button>
+                  </div>
+                </div>
+
+                <div class="form-grid-2 cs2-meta-row">
+                  <label class="form-field">
+                    <span>GSI Dinleme Portu (<code>gsi_port</code>)</span>
+                    <input type="number" id="cfg-cs2-port" min="1024" max="65535" step="1" />
+                  </label>
+                  <label class="form-field">
+                    <span>GSI Token (<code>gsi_token</code>)</span>
+                    <input type="text" id="cfg-cs2-token" placeholder="clutchbox_local_token" />
+                  </label>
+                </div>
+
+                <p class="steam-path-hint">Tespit edilen CS2 cfg klasörü: <code id="cs2-cfg-dir-text">—</code></p>
+
+                <div class="events-toolbar">
+                  <span>Otomatik Klip Tetikleyicileri (16 Olay)</span>
+                  <div class="events-bulk-btns">
+                    <button type="button" class="btn btn-xs btn-ghost" data-bulk-target="cs2" data-bulk-value="true">Tümünü Seç</button>
+                    <button type="button" class="btn btn-xs btn-ghost" data-bulk-target="cs2" data-bulk-value="false">Tümünü Temizle</button>
+                  </div>
+                </div>
+
+                <div id="cs2-events-grid" class="events-checkbox-grid">
+                  <!-- Rendered dynamically from CS2_EVENT_FIELDS -->
+                </div>
+              </div>
+
+              <!-- Card 6: LoL Olayları -->
+              <div class="studio-card settings-card settings-card-wide">
+                <div class="settings-card-head">
+                  <div class="head-with-switch">
+                    <h3>League of Legends Olayları</h3>
+                    <label class="switch-inline">
+                      <input type="checkbox" id="cfg-lol-enabled" class="toggle-switch" />
+                      <span>Aktif</span>
+                    </label>
+                  </div>
+                  <label class="inline-num-field">
+                    <span>Live API Sorgu Aralığı (<code>poll_interval_ms</code>)</span>
+                    <input type="number" id="cfg-lol-poll" min="100" max="5000" step="50" />
+                    <span>ms</span>
+                  </label>
+                </div>
+
+                <div class="events-toolbar">
+                  <span>Otomatik Klip Tetikleyicileri (18 Olay)</span>
+                  <div class="events-bulk-btns">
+                    <button type="button" class="btn btn-xs btn-ghost" data-bulk-target="lol" data-bulk-value="true">Tümünü Seç</button>
+                    <button type="button" class="btn btn-xs btn-ghost" data-bulk-target="lol" data-bulk-value="false">Tümünü Temizle</button>
+                  </div>
+                </div>
+
+                <div id="lol-events-grid" class="events-checkbox-grid">
+                  <!-- Rendered dynamically from LOL_EVENT_FIELDS -->
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- Sticky Footer Bar -->
+        <footer class="settings-footer">
+          <div class="settings-footer-left">
+            <span id="settings-dirty-indicator" class="dirty-pill hidden">Kaydedilmemiş değişiklikler var</span>
+            <span class="footer-ram-inline">Tahmini RAM: <strong id="footer-ram-value">— MiB</strong></span>
+          </div>
+          <div class="settings-footer-actions">
+            <button type="button" id="btn-discard-settings" class="btn btn-ghost">Değişiklikleri Geri Al</button>
+            <button type="button" id="btn-save-settings" class="btn btn-primary">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+                <polyline points="17 21 17 13 7 13 7 21"></polyline>
+                <polyline points="7 3 7 8 15 8"></polyline>
+              </svg>
+              <span>Ayarları Kaydet</span>
+            </button>
+          </div>
+        </footer>
+      </section>
+    </main>
+
+    <!-- Toast Stack -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

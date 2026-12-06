@@ -14,24 +14,22 @@ Ultra-lightweight, zero-bloat Windows auto-clipper for **Counter-Strike 2** and 
 ## Roadmap
 - [x] **Stage 1:** Core Rust workspace, `config.toml`, GOP-aligned RAM ring buffer, smart event chainer, CS2 GSI HTTP server + Steam auto-installer, LoL Live Client poller, Windows hardware diagnostics (`--diagnose`), GitHub Actions Windows CI.
 - [x] **Stage 2:** Windows GPU capture (`DXGI Desktop Duplication` + auto-recovery on fullscreen resolution switch), GPU D3D11 scaling (`4:3` / `1:1` / `16:10` / `21:9` → Stretch/Fit/Crop), Media Foundation HW MFT H.264 encoder (NVENC/AMF/QSV), pure-Rust MP4 muxer + `.json` sidecar, global manual replay hotkey (`Alt+F10`), and `--record-test <seconds>`.
-- [x] **Stage 3 (Current):** Multi-track WASAPI Process Loopback audio (Game + Discord/Comms + Mic), pure-Rust DSP/resampler, Windows Media Foundation AAC-LC encoder, 4-track MP4 muxing (Video + 3 discrete audio streams), microphone diagnostics, and native Windows system tray.
-- [ ] **Stage 4:** Separate Viewer & Trimmer desktop app (Tauri v2) with gallery, timeline event markers, live 3-track audio mixer, and FFmpeg export.
+- [x] **Stage 3:** Multi-track WASAPI Process Loopback audio (Game + Discord/Comms + Mic), pure-Rust DSP/resampler, Windows Media Foundation AAC-LC encoder, 4-track MP4 muxing (Video + 3 discrete audio streams), microphone diagnostics, and native Windows system tray.
+- [x] **Stage 4 (Current):** Separate Viewer & Trimmer desktop app (`clutchbox-viewer.exe`, Tauri v2 + pure HTML/CSS/JS, 0 MB RAM in-game) with Moments-style gallery, timeline event markers, draggable trim handles, live 3-track Web Audio API mixer, FFmpeg trim+mix export, and full Settings editor (`config.toml` + live RAM estimator + CS2 GSI installer).
 
 ## Quick Start (Windows)
-1. Download `clutchbox-daemon.exe` from GitHub Actions artifacts (or build with `cargo build --release`).
-2. Run hardware & environment diagnostics:
+1. Download `clutchbox-windows-x86_64` from GitHub Actions artifacts (contains both `clutchbox-daemon.exe` and `clutchbox-viewer.exe` — keep them in the same folder).
+2. Run hardware, GPU encoder, microphone, and CS2 diagnostics:
    ```powershell
    .\clutchbox-daemon.exe --diagnose
    ```
-3. Test 10 seconds of GPU capture + HW encoding + MP4 output immediately:
+3. Test 10 seconds of GPU capture + HW encoding + multi-track audio + MP4 output:
    ```powershell
    .\clutchbox-daemon.exe --record-test 10 --scaling stretch
    ```
-4. Automatically install the CS2 Game State Integration config into your Steam CS2 directory:
+4. Install CS2 Game State Integration (or click the button in `clutchbox-viewer.exe` → Ayarlar):
    ```powershell
    .\clutchbox-daemon.exe --install-gsi
    ```
-5. Run the live auto-clipper daemon (auto-starts capture when CS2 or LoL opens, frees RAM when closed, `Alt+F10` manual instant replay):
-   ```powershell
-   .\clutchbox-daemon.exe
-   ```
+5. Run the background auto-clipper daemon (`clutchbox-daemon.exe`); open `clutchbox-viewer.exe` anytime from the system tray (*"Open Clip Viewer"*) to watch, mix audio tracks, trim, and export clips.
+   - *(Note: Place `ffmpeg.exe` in PATH or next to `clutchbox-viewer.exe` for multi-track preview demuxing and trimmed `.mp4` export.)*

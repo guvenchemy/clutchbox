@@ -4,7 +4,11 @@ members = [
     "crates/clutchbox-core",
     "crates/clutchbox-games",
     "crates/clutchbox-capture",
+    "crates/clutchbox-viewer-core",
     "crates/clutchbox-daemon",
+]
+exclude = [
+    "apps/clutchbox-viewer/src-tauri",
 ]
 
 [workspace.package]
