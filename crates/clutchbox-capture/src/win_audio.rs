@@ -29,9 +29,7 @@ use windows::Win32::Media::Audio::{
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
 };
-use windows::Win32::Media::KernelStreaming::{
-    KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
-};
+use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Audio, MFShutdown, MFStartup, MFTEnumEx, MFAudioFormat_AAC,
@@ -54,6 +52,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 
 const MF_E_TRANSFORM_NEED_MORE_INPUT: HRESULT = HRESULT(0xC00D6D72_u32 as i32);
+const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const AAC_FRAME_SAMPLES: usize = 1024;
 const AAC_CHUNK_I16_LEN: usize = AAC_FRAME_SAMPLES * (TARGET_CHANNELS as usize);
 
@@ -566,9 +566,9 @@ unsafe fn parse_wave_format(wfx_ptr: *const WAVEFORMATEX) -> PcmInputFormat {
     } else if tag == WAVE_FORMAT_EXTENSIBLE {
         let ext = *(wfx_ptr as *const WAVEFORMATEXTENSIBLE);
         let sub: GUID = ext.SubFormat;
-        if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+        if sub == SUBTYPE_IEEE_FLOAT {
             SampleFormat::Float32
-        } else if sub == KSDATAFORMAT_SUBTYPE_PCM && wfx.wBitsPerSample == 16 {
+        } else if sub == SUBTYPE_PCM && wfx.wBitsPerSample == 16 {
             SampleFormat::Int16
         } else {
             SampleFormat::Int32
