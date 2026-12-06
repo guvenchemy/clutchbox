@@ -84,9 +84,16 @@ pub fn load_settings(config_path: &Path) -> Result<SettingsPayload> {
     })
 }
 
-/// Persists `config` to `config_path` and returns the refreshed `SettingsPayload`.
+/// Persists `config` to `config_path`, syncs Windows startup, and returns the refreshed `SettingsPayload`.
 pub fn save_settings(config_path: &Path, config: &AppConfig) -> Result<SettingsPayload> {
     config.save(config_path)?;
+    if let Err(err) = crate::autostart::sync_windows_autostart(config.general.start_with_windows) {
+        tracing::warn!(
+            ?err,
+            enabled = config.general.start_with_windows,
+            "Failed to sync Windows startup registry entry"
+        );
+    }
     Ok(SettingsPayload {
         config: config.clone(),
         config_path: config_path.to_string_lossy().into_owned(),

@@ -17,19 +17,11 @@ Ultra-lightweight, zero-bloat Windows auto-clipper for **Counter-Strike 2** and 
 - [x] **Stage 3:** Multi-track WASAPI Process Loopback audio (Game + Discord/Comms + Mic), pure-Rust DSP/resampler, Windows Media Foundation AAC-LC encoder, 4-track MP4 muxing (Video + 3 discrete audio streams), microphone diagnostics, and native Windows system tray.
 - [x] **Stage 4 (Current):** Separate Viewer & Trimmer desktop app (`clutchbox-viewer.exe`, Tauri v2 + pure HTML/CSS/JS, 0 MB RAM in-game) with Moments-style gallery, timeline event markers, draggable trim handles, live 3-track Web Audio API mixer, FFmpeg trim+mix export, and full Settings editor (`config.toml` + live RAM estimator + CS2 GSI installer).
 
-## Quick Start (Windows)
-1. Download `clutchbox-windows-x86_64` from GitHub Actions artifacts (contains both `clutchbox-daemon.exe` and `clutchbox-viewer.exe` — keep them in the same folder).
-2. Run hardware, GPU encoder, microphone, and CS2 diagnostics:
-   ```powershell
-   .\clutchbox-daemon.exe --diagnose
-   ```
-3. Test 10 seconds of GPU capture + HW encoding + multi-track audio + MP4 output:
-   ```powershell
-   .\clutchbox-daemon.exe --record-test 10 --scaling stretch
-   ```
-4. Install CS2 Game State Integration (or click the button in `clutchbox-viewer.exe` → Ayarlar):
-   ```powershell
-   .\clutchbox-daemon.exe --install-gsi
-   ```
-5. Run the background auto-clipper daemon (`clutchbox-daemon.exe`); open `clutchbox-viewer.exe` anytime from the system tray (*"Open Clip Viewer"*) to watch, mix audio tracks, trim, and export clips.
-   - *(Note: Place `ffmpeg.exe` in PATH or next to `clutchbox-viewer.exe` for multi-track preview demuxing and trimmed `.mp4` export.)*
+## Quick Start (Windows — 1-Click Installer)
+1. Download **`ClutchBox-Setup-x86_64`** from GitHub Actions artifacts and run **`ClutchBox-Setup-0.1.0-x86_64.exe`** (no admin/UAC prompt required — installs to `%LOCALAPPDATA%\Programs\ClutchBox` with `clutchbox-daemon.exe`, `clutchbox-viewer.exe`, and `ffmpeg.exe` pre-bundled!).
+2. Setup automatically configures:
+   - CS2 Game State Integration (`--install-gsi`)
+   - Optional Windows auto-start (`HKCU\...\Run\ClutchBox`)
+   - Desktop shortcut for **ClutchBox Viewer** + Start Menu shortcuts including **ClutchBox Diagnostics** and **ClutchBox 10s Record Test**
+3. Click **ClutchBox 10s Record Test** from the Start Menu to test GPU capture + audio + MP4 playback immediately, then open **ClutchBox Viewer** from your desktop or system tray.
+   - *(A portable zip `clutchbox-portable-windows-x86_64` is also uploaded on every CI run if you prefer no installer.)*

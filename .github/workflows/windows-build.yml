@@ -8,7 +8,7 @@ on:
 
 jobs:
   windows-build:
-    name: Build & Test (Windows x86_64 MSVC)
+    name: Build, Test & Package (Windows x86_64 MSVC)
     runs-on: windows-latest
 
     steps:
@@ -38,17 +38,76 @@ jobs:
       - name: Build release clutchbox-viewer.exe
         run: cargo build --release --manifest-path apps/clutchbox-viewer/src-tauri/Cargo.toml
 
-      - name: Stage Windows release bundle
+      - name: Fetch static ffmpeg.exe (essentials)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/windows-x86_64 | Out-Null
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-win64.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          $urls = @(
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          )
+          $downloaded = $false
+          foreach ($u in $urls) {
+            try {
+              Write-Host "Downloading FFmpeg from $u ..."
+              Invoke-WebRequest -Uri $u -OutFile $zipPath -MaximumRedirection 10
+              $downloaded = $true
+              break
+            } catch {
+              Write-Warning "Failed to download from $u : $_"
+            }
+          }
+          if (-not $downloaded) {
+            throw "Could not download FFmpeg from any mirror."
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+          if (-not $ffmpegExe) {
+            throw "ffmpeg.exe not found inside downloaded archive."
+          }
+          Copy-Item $ffmpegExe.FullName dist/windows-x86_64/ffmpeg.exe
+          Write-Host "Bundled ffmpeg.exe ($([math]::Round($ffmpegExe.Length / 1MB, 1)) MiB)"
+
+      - name: Stage Windows release bundle
+        shell: pwsh
+        run: |
           Copy-Item target/release/clutchbox-daemon.exe dist/windows-x86_64/
           Copy-Item apps/clutchbox-viewer/src-tauri/target/release/clutchbox-viewer.exe dist/windows-x86_64/
           Copy-Item README.md dist/windows-x86_64/
 
-      - name: Upload Windows binaries artifact
+      - name: Build Windows Setup.exe (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          New-Item -ItemType Directory -Force -Path dist/installer | Out-Null
+          & $iscc `
+            "/DAppVersion=0.1.0" `
+            "/DDistDir=..\dist\windows-x86_64" `
+            "/DIconFile=..\apps\clutchbox-viewer\src-tauri\icons\icon.ico" `
+            "/DOutputDir=..\dist\installer" `
+            installer/clutchbox.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist/installer
+
+      - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
         with:
-          name: clutchbox-windows-x86_64
+          name: ClutchBox-Setup-x86_64
+          path: dist/installer/ClutchBox-Setup-*.exe
+          if-no-files-found: error
+
+      - name: Upload Portable Windows Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: clutchbox-portable-windows-x86_64
           path: dist/windows-x86_64/*
           if-no-files-found: error

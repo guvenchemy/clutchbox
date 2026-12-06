@@ -16,8 +16,12 @@
   - `apps/clutchbox-viewer/src-tauri/`: Tauri v2 shell + localhost HTTP `Range` (`206`) media server (`127.0.0.1:0`) with CORS + 10 IPC commands.
   - `apps/clutchbox-viewer/ui/`: Zero-npm vanilla HTML/CSS/JS dark Moments-style UI with gallery, timeline event markers, dual trim handles, live Web Audio API 3-track GainNode mixer, and full Settings editor.
 
+- **Windows 1-Click Installer (`installer/clutchbox.iss`):**
+  - Inno Setup 6 per-user installer (`ClutchBox-Setup-0.1.0-x86_64.exe`, zero UAC prompt, installs to `%LOCALAPPDATA%\Programs\ClutchBox`) bundling `clutchbox-daemon.exe`, `clutchbox-viewer.exe`, and static `ffmpeg.exe` fetched during CI.
+  - Auto-runs `--install-gsi`, registers optional Windows auto-start (`HKCU\...\Run\ClutchBox`, also synced live by Viewer Settings via `autostart.rs`), creates Desktop + Start Menu shortcuts (including 1-click Diagnostics & 10s Record Test), and cleanly stops running ClutchBox processes on upgrade/uninstall.
+
 ## Next Concrete Steps (Windows Desktop Testing)
-1. Download `clutchbox-windows-x86_64` artifact (`clutchbox-daemon.exe` + `clutchbox-viewer.exe`) from GitHub Actions on the RTX 5070 Windows desktop.
-2. Run `.\clutchbox-daemon.exe --diagnose` and `.\clutchbox-daemon.exe --record-test 10 --scaling stretch` to verify real RTX 5070 NVENC, WASAPI loopback/mic capture, and 4-track MP4 playback.
-3. Run `.\clutchbox-viewer.exe` (with `ffmpeg.exe` in PATH or same directory) to verify clip playback, timeline markers, live 3-track audio mixing, trim+export, and Settings save.
+1. Download **`ClutchBox-Setup-x86_64`** (`ClutchBox-Setup-0.1.0-x86_64.exe`) from GitHub Actions on the RTX 5070 Windows desktop and double-click to install.
+2. Run **ClutchBox Diagnostics** and **ClutchBox 10s Record Test** from the Start Menu to verify real RTX 5070 NVENC, WASAPI loopback/mic capture, and 4-track MP4 playback.
+3. Open **ClutchBox Viewer** from desktop/tray to verify clip playback, timeline markers, live 3-track audio mixing, trim+export (bundled `ffmpeg.exe`), and Settings save.
 4. Capture any driver/runtime logs (`RUST_LOG=debug`) from first real hardware run and tune Media Foundation / WASAPI edge cases if needed; optionally add HEVC/AV1 MP4 `hvcC`/`av1C` muxer support in a follow-up.
