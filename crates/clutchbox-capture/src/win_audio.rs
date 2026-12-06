@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
-use windows::core::{implement, Interface, Ref, GUID, HRESULT, PROPVARIANT};
+use windows::core::{implement, Interface, GUID, HRESULT, PROPVARIANT};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, E_FAIL};
 use windows::Win32::Media::Audio::{
@@ -44,8 +44,8 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, CLSCTX_ALL,
-    COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
+    IAgileObject_Impl, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -198,7 +198,7 @@ fn run_track_supervisor(
     clock_start: Instant,
     stop_flag: &AtomicBool,
 ) {
-    let mut encoder = match unsafe { MfAacEncoder::new(bitrate_bytes_sec) } {
+    let encoder = match unsafe { MfAacEncoder::new(bitrate_bytes_sec) } {
         Ok(enc) => enc,
         Err(err) => {
             warn!(track = track_name, ?err, "Failed to initialize MF AAC encoder");
@@ -389,13 +389,15 @@ struct ProcessLoopbackHandler {
     state: Arc<(Mutex<Option<std::result::Result<IAudioClient, HRESULT>>>, Condvar)>,
 }
 
+impl IAgileObject_Impl for ProcessLoopbackHandler_Impl {}
+
 impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackHandler_Impl {
     fn ActivateCompleted(
         &self,
-        activateoperation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+        activateoperation: Option<&IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
         let outcome = unsafe {
-            match activateoperation.as_ref() {
+            match activateoperation {
                 Some(op) => {
                     let mut hr = HRESULT(0);
                     let mut unk = None;
