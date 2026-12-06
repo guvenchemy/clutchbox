@@ -137,6 +137,11 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $setupExe = (Get-ChildItem dist/installer/ClutchBox-Setup-*.exe | Select-Object -First 1).FullName
           $portableZip = (Get-ChildItem dist/ClutchBox-Portable-*.zip | Select-Object -First 1).FullName
-          gh release create $tag $setupExe $portableZip `
-            --title "ClutchBox $tag" `
-            --generate-notes
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $setupExe $portableZip --clobber
+          } else {
+            gh release create $tag $setupExe $portableZip `
+              --title "ClutchBox $tag" `
+              --generate-notes
+          }
