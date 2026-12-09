@@ -62,13 +62,12 @@ async fn delete_clip(clip_id: String, state: State<'_, AppState>) -> Result<(), 
     let clips_dir = state.current_clips_dir();
     let cache_dir = state.cache_dir.clone();
     tokio::task::spawn_blocking(move || {
-        library::delete_clip(&clips_dir, &clip_id)?;
+        library::delete_clip(&clips_dir, &clip_id).map_err(|err| err.to_string())?;
         cleanup_preview_cache_for_clip(&cache_dir, &clip_id);
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), String>(())
     })
     .await
     .map_err(|err| format!("Delete clip task failed: {err}"))?
-    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
