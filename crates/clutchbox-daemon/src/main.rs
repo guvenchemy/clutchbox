@@ -1,4 +1,5 @@
 mod diagnose;
+mod logging;
 mod process_watch;
 mod tray;
 
@@ -18,11 +19,10 @@ use clutchbox_core::steam_gsi;
 use clutchbox_games::{cs2_gsi, lol_live};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
-use tracing_subscriber::EnvFilter;
-use tray::{spawn_system_tray, TrayAction, TrayInit};
+use tray::{spawn_system_tray, TrayAction, TrayHandle, TrayInit};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliScaling {
@@ -111,18 +111,37 @@ impl ActiveSession {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
     let cfg_path = match cli.config {
         Some(p) => p,
         None => AppConfig::default_config_path()?,
     };
-    let config = AppConfig::load_or_create(&cfg_path)?;
+    let logs_dir = cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("logs");
+
+    let is_tray_background = !cli.diagnose
+        && !cli.install_gsi
+        && cli.record_test.is_none()
+        && !cli.listen_events
+        && !cli.no_tray;
+
+    if is_tray_background {
+        logging::detach_console_if_windows();
+    }
+
+    let default_log_level = if cli.diagnose || cli.install_gsi {
+        "warn"
+    } else {
+        "info"
+    };
+    let log_path =
+        logging::init_logging_with_level(&logs_dir, !is_tray_background, default_log_level);
+
+    let mut config = AppConfig::load_or_create(&cfg_path)?;
+    let mut last_cfg_mtime = read_file_mtime(&cfg_path);
 
     if cli.diagnose {
         let report = diagnose::run_diagnostics(&config, &cfg_path);
@@ -146,6 +165,7 @@ async fn main() -> Result<()> {
 
     info!(
         config_path = %cfg_path.display(),
+        log_file = %log_path.display(),
         preset = config.video.preset.label(),
         codec = ?config.video.codec,
         est_ring_buffer_mib = format!("{:.1}", config.estimate_ring_buffer_mib()),
@@ -165,16 +185,19 @@ async fn main() -> Result<()> {
         warn!(?err, hotkey = %config.clipping.manual_hotkey, "Global hotkey disabled");
     }
 
-    if !cli.no_tray && !cli.listen_events {
-        spawn_system_tray(
+    let tray_handle = if !cli.no_tray && !cli.listen_events {
+        Some(spawn_system_tray(
             TrayInit {
                 manual_hotkey: config.clipping.manual_hotkey.clone(),
                 clips_dir: config.general.clips_dir.clone(),
                 config_path: cfg_path.clone(),
+                logs_dir: logs_dir.clone(),
             },
             tray_tx,
-        );
-    }
+        ))
+    } else {
+        None
+    };
 
     if config.cs2.enabled {
         let cs2_tx = ev_tx.clone();
@@ -198,7 +221,7 @@ async fn main() -> Result<()> {
     }
 
     let buffer_secs = config.clipping.required_buffer_secs();
-    let max_bytes = ((config.estimate_ring_buffer_mib() * 1.35) * 1024.0 * 1024.0) as usize;
+    let max_bytes = calc_max_bytes(&config);
     let ring_buffer = Arc::new(Mutex::new(RamRingBuffer::new(buffer_secs, max_bytes)));
 
     let mut active_session: Option<ActiveSession> = None;
@@ -209,9 +232,11 @@ async fn main() -> Result<()> {
             active_session = start_game_session(forced, &config, &ring_buffer, clock_start);
         }
     }
+    update_tray_status(tray_handle.as_ref(), active_session.as_ref());
 
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut proc_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut cfg_tick = tokio::time::interval(Duration::from_secs(2));
 
     info!(
         mode = if cli.listen_events { "listen-events" } else { "live-capture" },
@@ -253,6 +278,10 @@ async fn main() -> Result<()> {
                         let _ = std::fs::create_dir_all(&config.general.clips_dir);
                         open_in_shell(&config.general.clips_dir);
                     }
+                    TrayAction::OpenLogs => {
+                        let _ = std::fs::create_dir_all(&logs_dir);
+                        open_in_shell(&logs_dir);
+                    }
                     TrayAction::OpenConfig => {
                         open_in_shell(&cfg_path);
                     }
@@ -291,6 +320,60 @@ async fn main() -> Result<()> {
                     }
                     if let Some(game) = detected {
                         active_session = start_game_session(game, &config, &ring_buffer, clock_start);
+                    }
+                    update_tray_status(tray_handle.as_ref(), active_session.as_ref());
+                }
+            }
+            _ = cfg_tick.tick() => {
+                let current_mtime = read_file_mtime(&cfg_path);
+                if current_mtime.is_some() && current_mtime != last_cfg_mtime {
+                    last_cfg_mtime = current_mtime;
+                    match AppConfig::load_or_create(&cfg_path) {
+                        Ok(new_cfg) => {
+                            let capture_changed = capture_settings_changed(&config, &new_cfg);
+                            let buffer_changed = buffer_budget_changed(&config, &new_cfg);
+                            if config.clipping.manual_hotkey != new_cfg.clipping.manual_hotkey
+                                || config.cs2.gsi_port != new_cfg.cs2.gsi_port
+                            {
+                                info!(
+                                    hotkey_changed = (config.clipping.manual_hotkey != new_cfg.clipping.manual_hotkey),
+                                    gsi_port_changed = (config.cs2.gsi_port != new_cfg.cs2.gsi_port),
+                                    "Hotkey or CS2 GSI port changed in config.toml; takes effect on next daemon restart"
+                                );
+                            }
+                            if capture_changed || buffer_changed {
+                                if let Some(session) = active_session.take() {
+                                    let now_ms = clock_start.elapsed().as_millis() as u64;
+                                    if let Some(completed) = chainer.flush(now_ms) {
+                                        handle_completed_clip(&completed, &config, &ring_buffer, Some(&session));
+                                    }
+                                    let game = session.game;
+                                    session.stop();
+                                    config = new_cfg;
+                                    *ring_buffer.lock().expect("ring lock") = RamRingBuffer::new(
+                                        config.clipping.required_buffer_secs(),
+                                        calc_max_bytes(&config),
+                                    );
+                                    active_session = start_game_session(game, &config, &ring_buffer, clock_start);
+                                    update_tray_status(tray_handle.as_ref(), active_session.as_ref());
+                                } else {
+                                    config = new_cfg;
+                                    *ring_buffer.lock().expect("ring lock") = RamRingBuffer::new(
+                                        config.clipping.required_buffer_secs(),
+                                        calc_max_bytes(&config),
+                                    );
+                                }
+                            } else {
+                                config = new_cfg;
+                            }
+                            info!(
+                                capture_restarted = capture_changed || buffer_changed,
+                                "Hot-reloaded config.toml"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(?err, "Failed to hot-reload config.toml; keeping previous settings");
+                        }
                     }
                 }
             }
@@ -606,4 +689,96 @@ async fn run_record_test(config: &AppConfig, secs: u64, scaling: ScalingMode) ->
     }
 
     Ok(())
+}
+
+fn read_file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn calc_max_bytes(config: &AppConfig) -> usize {
+    ((config.estimate_ring_buffer_mib() * 1.35) * 1024.0 * 1024.0) as usize
+}
+
+fn update_tray_status(tray: Option<&TrayHandle>, session: Option<&ActiveSession>) {
+    let Some(tray) = tray else { return };
+    if let Some(session) = session {
+        let msg = format!(
+            "ClutchBox — Kayıtta: {} ({})",
+            session.game.folder_name(),
+            session.video.info.encoder_name
+        );
+        tray.set_status(&msg, &msg);
+    } else {
+        tray.set_status(
+            "ClutchBox — Beklemede (CS2 & LoL)",
+            "ClutchBox — Beklemede (CS2 & LoL izleniyor)",
+        );
+    }
+}
+
+fn capture_settings_changed(old: &AppConfig, new: &AppConfig) -> bool {
+    old.video.preset != new.video.preset
+        || old.video.codec != new.video.codec
+        || old.video.bitrate_mbps_override != new.video.bitrate_mbps_override
+        || old.video.keyframe_interval_secs != new.video.keyframe_interval_secs
+        || old.audio != new.audio
+        || old.cs2.scaling != new.cs2.scaling
+        || old.lol.scaling != new.lol.scaling
+}
+
+fn buffer_budget_changed(old: &AppConfig, new: &AppConfig) -> bool {
+    old.clipping.required_buffer_secs() != new.clipping.required_buffer_secs()
+        || (old.estimate_ring_buffer_mib() - new.estimate_ring_buffer_mib()).abs() > 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clutchbox_core::config::VideoPreset;
+
+    #[test]
+    fn capture_settings_changed_tracks_encoder_audio_and_scaling() {
+        let base = AppConfig::default();
+        assert!(!capture_settings_changed(&base, &base));
+
+        let mut video_changed = base.clone();
+        video_changed.video.preset = VideoPreset::P1440F60;
+        assert!(capture_settings_changed(&base, &video_changed));
+
+        let mut audio_changed = base.clone();
+        audio_changed.audio.mic_track_enabled = false;
+        assert!(capture_settings_changed(&base, &audio_changed));
+
+        let mut cs2_scaling_changed = base.clone();
+        cs2_scaling_changed.cs2.scaling = ScalingMode::FitLetterbox;
+        assert!(capture_settings_changed(&base, &cs2_scaling_changed));
+
+        let mut lol_scaling_changed = base.clone();
+        lol_scaling_changed.lol.scaling = ScalingMode::CropToFill;
+        assert!(capture_settings_changed(&base, &lol_scaling_changed));
+
+        let mut events_and_preroll_changed = base.clone();
+        events_and_preroll_changed.cs2.events.kill = !base.cs2.events.kill;
+        events_and_preroll_changed.lol.events.assist = !base.lol.events.assist;
+        events_and_preroll_changed.clipping.pre_roll_secs += 5;
+        assert!(!capture_settings_changed(&base, &events_and_preroll_changed));
+    }
+
+    #[test]
+    fn buffer_budget_changed_tracks_secs_and_bitrate_estimate() {
+        let base = AppConfig::default();
+        assert!(!buffer_budget_changed(&base, &base));
+
+        let mut preroll_changed = base.clone();
+        preroll_changed.clipping.pre_roll_secs += 5;
+        assert!(buffer_budget_changed(&base, &preroll_changed));
+
+        let mut bitrate_changed = base.clone();
+        bitrate_changed.video.bitrate_mbps_override = Some(35.0);
+        assert!(buffer_budget_changed(&base, &bitrate_changed));
+
+        let mut event_only_changed = base.clone();
+        event_only_changed.cs2.events.kill = !base.cs2.events.kill;
+        assert!(!buffer_budget_changed(&base, &event_only_changed));
+    }
 }

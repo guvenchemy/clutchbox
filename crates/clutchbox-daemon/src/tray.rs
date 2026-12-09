@@ -1,11 +1,16 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+
+const DEFAULT_STATUS_TEXT: &str = "ClutchBox — Beklemede (CS2 & LoL)";
+const DEFAULT_TOOLTIP: &str = "ClutchBox — Beklemede (CS2 & LoL izleniyor)";
 
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ManualReplay,
     OpenClipsDir,
+    OpenLogs,
     OpenConfig,
     InstallCs2Gsi,
     OpenViewer,
@@ -18,16 +23,62 @@ pub struct TrayInit {
     pub manual_hotkey: String,
     pub clips_dir: PathBuf,
     pub config_path: PathBuf,
+    pub logs_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct TrayStatusState {
+    generation: u64,
+    status_text: String,
+    tooltip: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrayHandle {
+    state: Arc<Mutex<TrayStatusState>>,
+}
+
+impl TrayHandle {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(TrayStatusState {
+                generation: 0,
+                status_text: DEFAULT_STATUS_TEXT.to_string(),
+                tooltip: DEFAULT_TOOLTIP.to_string(),
+            })),
+        }
+    }
+
+    pub fn set_status(&self, status_text: impl Into<String>, tooltip: impl Into<String>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.status_text = status_text.into();
+        guard.tooltip = tooltip.into();
+        guard.generation = guard.generation.wrapping_add(1);
+    }
+
+    pub fn current_status(&self) -> (String, String) {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.status_text.clone(), guard.tooltip.clone())
+    }
 }
 
 /// Spawns the lightweight native Windows system tray on a dedicated Win32 message thread.
-/// On non-Windows hosts this is a clean no-op.
-pub fn spawn_system_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) {
+/// On non-Windows hosts this is a clean no-op that still returns a working `TrayHandle`.
+pub fn spawn_system_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) -> TrayHandle {
+    let handle = TrayHandle::new();
+
     #[cfg(windows)]
     {
+        let state = Arc::clone(&handle.state);
         let _ = std::thread::Builder::new()
             .name("clutchbox-tray".into())
-            .spawn(move || run_windows_tray(init, tx));
+            .spawn(move || run_windows_tray(init, tx, state));
     }
 
     #[cfg(not(windows))]
@@ -35,6 +86,8 @@ pub fn spawn_system_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) {
         let _ = (init, tx);
         tracing::debug!("System tray is Windows-only; skipped on non-Windows host");
     }
+
+    handle
 }
 
 /// Generates a crisp 32x32 RGBA icon (dark rounded square + emerald clutch ring + red rec dot)
@@ -80,11 +133,15 @@ pub fn generate_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
 }
 
 #[cfg(windows)]
-fn run_windows_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) {
+fn run_windows_tray(
+    init: TrayInit,
+    tx: mpsc::Sender<TrayAction>,
+    state: Arc<Mutex<TrayStatusState>>,
+) {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+        DispatchMessageW, GetMessageW, KillTimer, SetTimer, TranslateMessage, MSG,
     };
 
     let (rgba, w, h) = generate_tray_icon_rgba();
@@ -96,7 +153,18 @@ fn run_windows_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) {
         }
     };
 
-    let status_item = MenuItem::new("ClutchBox — Monitoring CS2 & LoL", false, None);
+    let (mut last_seen_gen, initial_status, initial_tooltip) = {
+        let guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            guard.generation,
+            guard.status_text.clone(),
+            guard.tooltip.clone(),
+        )
+    };
+
+    let status_item = MenuItem::new(&initial_status, false, None);
     let replay_item = MenuItem::new(
         format!("Save Instant Replay ({})", init.manual_hotkey),
         true,
@@ -105,6 +173,7 @@ fn run_windows_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) {
     let clips_item = MenuItem::new("Open Clips Folder", true, None);
     let viewer_item = MenuItem::new("Open Clip Viewer", true, None);
     let config_item = MenuItem::new("Edit config.toml", true, None);
+    let logs_item = MenuItem::new("Open Logs Folder", true, None);
     let gsi_item = MenuItem::new("Install / Repair CS2 GSI", true, None);
     let quit_item = MenuItem::new("Quit ClutchBox", true, None);
 
@@ -112,6 +181,7 @@ fn run_windows_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) {
     let clips_id = clips_item.id().clone();
     let viewer_id = viewer_item.id().clone();
     let config_id = config_item.id().clone();
+    let logs_id = logs_item.id().clone();
     let gsi_id = gsi_item.id().clone();
     let quit_id = quit_item.id().clone();
 
@@ -123,15 +193,16 @@ fn run_windows_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) {
     let _ = menu.append(&viewer_item);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&config_item);
+    let _ = menu.append(&logs_item);
     let _ = menu.append(&gsi_item);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit_item);
 
-    let _tray = match TrayIconBuilder::new()
+    let tray = match TrayIconBuilder::new()
         .with_id("clutchbox-daemon-tray")
         .with_menu(Box::new(menu))
         .with_icon(icon)
-        .with_tooltip("ClutchBox — Lightweight CS2 & LoL Auto-Clipper")
+        .with_tooltip(&initial_tooltip)
         .build()
     {
         Ok(t) => t,
@@ -144,6 +215,7 @@ fn run_windows_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) {
     tracing::info!(
         clips = %init.clips_dir.display(),
         config = %init.config_path.display(),
+        logs = %init.logs_dir.display(),
         "Windows system tray initialized"
     );
 
@@ -162,6 +234,8 @@ fn run_windows_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) {
                     Some(TrayAction::OpenViewer)
                 } else if event.id == config_id {
                     Some(TrayAction::OpenConfig)
+                } else if event.id == logs_id {
+                    Some(TrayAction::OpenLogs)
                 } else if event.id == gsi_id {
                     Some(TrayAction::InstallCs2Gsi)
                 } else if event.id == quit_id {
@@ -180,12 +254,40 @@ fn run_windows_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) {
         })
         .ok();
 
+    // 1s timer ensures the tray message thread wakes periodically to apply status updates on-thread.
+    let timer_id = unsafe { SetTimer(None, 0, 1000, None) };
+
     // Standard Win32 message loop required for Shell_NotifyIconW tray menu events.
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+
+            let pending_update = {
+                let guard = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.generation != last_seen_gen {
+                    Some((
+                        guard.generation,
+                        guard.status_text.clone(),
+                        guard.tooltip.clone(),
+                    ))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((generation, text, tooltip)) = pending_update {
+                last_seen_gen = generation;
+                status_item.set_text(&text);
+                let _ = tray.set_tooltip(Some(&tooltip));
+            }
+        }
+
+        if timer_id != 0 {
+            let _ = KillTimer(None, timer_id);
         }
     }
 }
@@ -203,5 +305,21 @@ mod tests {
         let center = ((16 * 32 + 16) * 4) as usize;
         assert_eq!(rgba[center + 3], 255);
         assert!(rgba[center] > 200);
+    }
+
+    #[test]
+    fn tray_handle_updates_and_reads_status() {
+        let handle = TrayHandle::new();
+        let (initial_status, initial_tooltip) = handle.current_status();
+        assert_eq!(initial_status, DEFAULT_STATUS_TEXT);
+        assert_eq!(initial_tooltip, DEFAULT_TOOLTIP);
+
+        handle.set_status(
+            "ClutchBox — Kayıtta: CS2 (NVENC)",
+            "ClutchBox — Kayıtta: CS2 (NVENC)",
+        );
+        let (status, tooltip) = handle.current_status();
+        assert_eq!(status, "ClutchBox — Kayıtta: CS2 (NVENC)");
+        assert_eq!(tooltip, "ClutchBox — Kayıtta: CS2 (NVENC)");
     }
 }

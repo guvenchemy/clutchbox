@@ -365,11 +365,12 @@
                   <label class="form-field">
                     <span>Video Kodlayıcı (<code>codec</code>)</span>
                     <select id="cfg-video-codec">
-                      <option value="auto">Otomatik (GPU'ya göre HEVC / H.264)</option>
+                      <option value="auto">Otomatik — H.264 Donanım (NVENC / AMF / QuickSync)</option>
                       <option value="h264">H.264 (Maksimum Uyumluluk)</option>
-                      <option value="hevc">HEVC / H.265 (Daha Küçük Boyut)</option>
-                      <option value="av1">AV1 (Yeni Nesil GPU)</option>
+                      <option value="hevc" disabled>HEVC / H.265 — Yakında (şu an H.264 aktif)</option>
+                      <option value="av1" disabled>AV1 — Yakında (şu an H.264 aktif)</option>
                     </select>
+                    <small class="field-hint">Mevcut sürümde tüm GPU'larda (RTX 30/40/50, AMD, Intel) kararlı H.264 donanım kodlaması kullanılır; HEVC/AV1 gerçek donanım testinden sonra açılacaktır.</small>
                   </label>
 
                   <label class="form-field">

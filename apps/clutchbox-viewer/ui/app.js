@@ -1036,6 +1036,11 @@ function setSettingsDirty(dirty) {
   dom.settingsDirtyIndicator.classList.toggle("hidden", !dirty);
 }
 
+function normalizeVideoCodec(codec) {
+  const val = String(codec || "").trim().toLowerCase();
+  return val === "h264" ? "h264" : "auto";
+}
+
 function populateSettingsForm(cfg) {
   if (!cfg) return;
   state.draftConfig = structuredClone(cfg);
@@ -1047,7 +1052,7 @@ function populateSettingsForm(cfg) {
 
   // video
   dom.cfgVideoPreset.value = cfg.video?.preset ?? "p1080_f60";
-  dom.cfgVideoCodec.value = cfg.video?.codec ?? "auto";
+  dom.cfgVideoCodec.value = normalizeVideoCodec(cfg.video?.codec);
   dom.cfgVideoBitrate.value =
     cfg.video?.bitrate_mbps_override !== null && cfg.video?.bitrate_mbps_override !== undefined
       ? String(cfg.video.bitrate_mbps_override)
@@ -1126,7 +1131,7 @@ function readConfigFromForm() {
     },
     video: {
       preset: dom.cfgVideoPreset.value,
-      codec: dom.cfgVideoCodec.value,
+      codec: normalizeVideoCodec(dom.cfgVideoCodec.value),
       bitrate_mbps_override:
         parsedBitrate !== null && Number.isFinite(parsedBitrate) && parsedBitrate > 0
           ? parsedBitrate
@@ -1206,7 +1211,13 @@ async function saveSettings() {
     state.estimatedRamMib = res.estimated_ram_mib;
     populateSettingsForm(res.config);
     renderRamBadge(state.estimatedRamMib);
-    showToast("Ayarlar Kaydedildi", state.configPath || "config.toml güncellendi", "success");
+    const savedPathNote = state.configPath ? `${state.configPath} · ` : "";
+    showToast(
+      "Ayarlar Kaydedildi",
+      `${savedPathNote}clutchbox-daemon değişiklikleri otomatik algılar (~2 sn içinde canlı uygulanır; kısayol/GSI portu değişikliği daemon yeniden başlatıldığında geçerli olur).`,
+      "success",
+      6500
+    );
   } catch (err) {
     showToast("Kaydetme Hatası", err?.message || String(err), "error");
   } finally {

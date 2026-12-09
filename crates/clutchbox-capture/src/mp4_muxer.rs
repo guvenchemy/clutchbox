@@ -1,4 +1,4 @@
-use crate::annexb::{annexb_to_avcc, extract_h264_sps_pps};
+use crate::annexb::{annexb_to_avcc, h264_nal_type, split_annexb_nals};
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use clutchbox_core::clip_meta::ClipMetadata;
@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = 48_000;
 const AAC_SAMPLES_PER_FRAME: u32 = 1024;
+const AAC_SILENCE_48KHZ_STEREO: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+const AUDIO_GAP_TOLERANCE_TICKS: u64 = (AAC_SAMPLES_PER_FRAME as u64) * 2;
+const MAX_SILENCE_PAD_FRAMES_PER_GAP: usize = 14_062;
 
 /// Muxes a keyframe-aligned H.264 Annex-B + multi-track AAC `ClipSnapshot` from RAM directly into a
 /// standards-compliant `.mp4` (zero re-encoding) and writes its companion `.json` sidecar file.
@@ -34,8 +37,14 @@ pub fn write_h264_mp4_and_sidecar(
         bail!("cannot export clip: snapshot contains no video packets");
     }
 
-    let (sps, pps) = extract_h264_sps_pps(snapshot.video_packets.iter().map(|p| p.payload.as_slice()))
-        .context("H.264 SPS/PPS headers not found in snapshot packets")?;
+    let (packet_sps, packet_pps) =
+        extract_packet_sps_pps(snapshot.video_packets.iter().map(|p| p.payload.as_slice()));
+    let sps = packet_sps
+        .or_else(|| snapshot.cached_sps.clone().filter(|v| !v.is_empty()))
+        .context("H.264 SPS header not found in snapshot packets or cache")?;
+    let pps = packet_pps
+        .or_else(|| snapshot.cached_pps.clone().filter(|v| !v.is_empty()))
+        .context("H.264 PPS header not found in snapshot packets or cache")?;
 
     if let Some(parent) = mp4_path.parent() {
         fs::create_dir_all(parent)?;
@@ -70,11 +79,17 @@ pub fn write_h264_mp4_and_sidecar(
         }),
     })?;
 
-    // Register one discrete MP4 audio track per populated audio stream in deterministic order.
+    let default_frame_ticks = (VIDEO_TIMESCALE / fps.max(1)).max(1);
+    let base_pts_us = snapshot.video_packets[0].pts_us;
+
+    // Register one discrete MP4 audio track per stream that has at least one in-window packet.
     let mut sorted_audio_ids: Vec<u8> = snapshot
         .audio_tracks
         .iter()
-        .filter(|(_, pkts)| !pkts.is_empty())
+        .filter(|(_, pkts)| {
+            pkts.iter()
+                .any(|p| !p.payload.is_empty() && p.pts_us.saturating_add(21_333) >= base_pts_us)
+        })
         .map(|(&id, _)| id)
         .collect();
     sorted_audio_ids.sort_unstable();
@@ -95,9 +110,6 @@ pub fn write_h264_mp4_and_sidecar(
         })?;
         mp4_audio_track_map.push((ring_track_id, mp4_track_id));
     }
-
-    let default_frame_ticks = (VIDEO_TIMESCALE / fps.max(1)).max(1);
-    let base_pts_us = snapshot.video_packets[0].pts_us;
 
     let mut written_video_samples = 0usize;
     for idx in 0..snapshot.video_packets.len() {
@@ -137,14 +149,44 @@ pub fn write_h264_mp4_and_sidecar(
         bail!("snapshot contained no video slice NALs after AVCC conversion");
     }
 
-    // Write each discrete AAC audio track.
+    // Write each discrete AAC audio track with timestamp alignment & silence gap padding.
+    let frame_ticks = u64::from(AAC_SAMPLES_PER_FRAME);
+    let silence_bytes = Bytes::from_static(&AAC_SILENCE_48KHZ_STEREO);
     for (ring_track_id, mp4_track_id) in mp4_audio_track_map {
         if let Some(packets) = snapshot.audio_tracks.get(&ring_track_id) {
+            let mut sorted_packets: Vec<&_> = packets.iter().collect();
+            sorted_packets.sort_by_key(|p| p.pts_us);
+
             let mut running_ticks: u64 = 0;
-            for pkt in packets {
+            for pkt in sorted_packets {
                 if pkt.payload.is_empty() {
                     continue;
                 }
+                if pkt.pts_us.saturating_add(21_333) < base_pts_us {
+                    continue;
+                }
+
+                let rel_us = pkt.pts_us.saturating_sub(base_pts_us);
+                let target_ticks = us_to_ticks(rel_us, AUDIO_TIMESCALE);
+                if target_ticks > running_ticks.saturating_add(AUDIO_GAP_TOLERANCE_TICKS) {
+                    let gap_ticks = target_ticks - running_ticks;
+                    let pad_frames = (gap_ticks.saturating_add(frame_ticks / 2) / frame_ticks)
+                        .min(MAX_SILENCE_PAD_FRAMES_PER_GAP as u64)
+                        as usize;
+
+                    for _ in 0..pad_frames {
+                        let silence_sample = Mp4Sample {
+                            start_time: running_ticks,
+                            duration: AAC_SAMPLES_PER_FRAME,
+                            rendering_offset: 0,
+                            is_sync: true,
+                            bytes: silence_bytes.clone(),
+                        };
+                        mp4_writer.write_sample(mp4_track_id, &silence_sample)?;
+                        running_ticks = running_ticks.saturating_add(frame_ticks);
+                    }
+                }
+
                 let sample = Mp4Sample {
                     start_time: running_ticks,
                     duration: AAC_SAMPLES_PER_FRAME,
@@ -153,7 +195,7 @@ pub fn write_h264_mp4_and_sidecar(
                     bytes: Bytes::copy_from_slice(&pkt.payload),
                 };
                 mp4_writer.write_sample(mp4_track_id, &sample)?;
-                running_ticks = running_ticks.saturating_add(u64::from(AAC_SAMPLES_PER_FRAME));
+                running_ticks = running_ticks.saturating_add(frame_ticks);
             }
         }
     }
@@ -164,6 +206,29 @@ pub fn write_h264_mp4_and_sidecar(
     metadata.save_json(&sidecar_path)?;
 
     Ok((mp4_path.to_path_buf(), sidecar_path))
+}
+
+fn extract_packet_sps_pps<'a, I>(packets: I) -> (Option<Vec<u8>>, Option<Vec<u8>>)
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut sps: Option<Vec<u8>> = None;
+    let mut pps: Option<Vec<u8>> = None;
+
+    for pkt in packets {
+        for nal in split_annexb_nals(pkt) {
+            match h264_nal_type(nal) {
+                Some(7) if sps.is_none() => sps = Some(nal.to_vec()),
+                Some(8) if pps.is_none() => pps = Some(nal.to_vec()),
+                _ => {}
+            }
+            if sps.is_some() && pps.is_some() {
+                return (sps, pps);
+            }
+        }
+    }
+
+    (sps, pps)
 }
 
 fn us_to_ticks(us: u64, timescale: u32) -> u64 {
@@ -232,6 +297,8 @@ mod tests {
                 },
             ],
             audio_tracks,
+            cached_sps: None,
+            cached_pps: None,
         };
 
         let meta = ClipMetadata {
@@ -286,6 +353,160 @@ mod tests {
 
         let loaded_meta = ClipMetadata::load_json(&written_json).expect("load sidecar");
         assert_eq!(loaded_meta.audio_tracks.len(), 3);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn test_metadata() -> ClipMetadata {
+        ClipMetadata {
+            version: 1,
+            game: GameKind::Cs2,
+            primary_tag: "test".into(),
+            created_at: chrono::Utc::now(),
+            duration_ms: 1000,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: "H.264".into(),
+            audio_tracks: vec![AudioTrackMeta {
+                track_index: 1,
+                name: "Comms".into(),
+                source: "Discord.exe".into(),
+            }],
+            markers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn muxes_valid_mp4_using_cached_sps_pps_when_packets_omit_headers() {
+        let idr_slice_only = vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x01, 0x02, 0x03];
+        let p_frame = vec![0, 0, 0, 1, 0x41, 0x9A, 0x11, 0x22, 0x33];
+
+        let snapshot = ClipSnapshot {
+            actual_start_us: 1_000_000,
+            actual_end_us: 1_016_667,
+            video_packets: vec![
+                VideoPacket {
+                    pts_us: 1_000_000,
+                    dts_us: 1_000_000,
+                    is_keyframe: true,
+                    payload: idr_slice_only,
+                },
+                VideoPacket {
+                    pts_us: 1_016_667,
+                    dts_us: 1_016_667,
+                    is_keyframe: false,
+                    payload: p_frame,
+                },
+            ],
+            audio_tracks: HashMap::new(),
+            cached_sps: Some(vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9]),
+            cached_pps: Some(vec![0x68, 0xEB, 0xE3, 0xCB]),
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "clutchbox_mp4_cached_headers_test_{}",
+            std::process::id()
+        ));
+        let mp4_path = tmp_dir.join("cached_headers.mp4");
+        let (written_mp4, _) = write_h264_mp4_and_sidecar(
+            &mp4_path,
+            &snapshot,
+            1920,
+            1080,
+            60,
+            192_000,
+            &test_metadata(),
+        )
+        .expect("mux with cached SPS/PPS");
+
+        let f = File::open(&written_mp4).expect("open mp4");
+        let size = f.metadata().unwrap().len();
+        let reader = Mp4Reader::read_header(BufReader::new(f), size).expect("valid mp4 header");
+        assert_eq!(reader.tracks().len(), 1);
+        assert_eq!(reader.sample_count(1).unwrap(), 2);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pads_leading_offset_and_mid_clip_silence_gap_for_av_sync() {
+        let mut idr_frame = Vec::new();
+        idr_frame.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9]);
+        idr_frame.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEB, 0xE3, 0xCB]);
+        idr_frame.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x01, 0x02, 0x03]);
+        let p_frame = vec![0, 0, 0, 1, 0x41, 0x9A, 0x11, 0x22, 0x33];
+
+        let mut audio_tracks = HashMap::new();
+        audio_tracks.insert(
+            1u8,
+            vec![
+                AudioPacket {
+                    track_id: 1,
+                    pts_us: 11_000_000, // 1.0s leading offset after video start (10.0s)
+                    payload: AAC_SILENCE_48KHZ_STEREO.to_vec(),
+                },
+                AudioPacket {
+                    track_id: 1,
+                    pts_us: 13_000_000, // ~2.0s mid-clip gap
+                    payload: AAC_SILENCE_48KHZ_STEREO.to_vec(),
+                },
+            ],
+        );
+
+        let snapshot = ClipSnapshot {
+            actual_start_us: 10_000_000,
+            actual_end_us: 13_000_000,
+            video_packets: vec![
+                VideoPacket {
+                    pts_us: 10_000_000,
+                    dts_us: 10_000_000,
+                    is_keyframe: true,
+                    payload: idr_frame,
+                },
+                VideoPacket {
+                    pts_us: 11_500_000,
+                    dts_us: 11_500_000,
+                    is_keyframe: false,
+                    payload: p_frame.clone(),
+                },
+                VideoPacket {
+                    pts_us: 13_000_000,
+                    dts_us: 13_000_000,
+                    is_keyframe: false,
+                    payload: p_frame,
+                },
+            ],
+            audio_tracks,
+            cached_sps: None,
+            cached_pps: None,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "clutchbox_mp4_av_sync_test_{}",
+            std::process::id()
+        ));
+        let mp4_path = tmp_dir.join("av_sync.mp4");
+        let (written_mp4, _) = write_h264_mp4_and_sidecar(
+            &mp4_path,
+            &snapshot,
+            1920,
+            1080,
+            60,
+            192_000,
+            &test_metadata(),
+        )
+        .expect("mux with av sync silence padding");
+
+        let f = File::open(&written_mp4).expect("open mp4");
+        let size = f.metadata().unwrap().len();
+        let reader = Mp4Reader::read_header(BufReader::new(f), size).expect("valid mp4 header");
+        assert_eq!(reader.tracks().len(), 2);
+        let audio_samples = reader.sample_count(2).unwrap();
+        assert!(
+            (140..=145).contains(&audio_samples),
+            "expected ~142 padded AAC samples for 3.0s span, got {audio_samples}"
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -26,6 +26,8 @@ pub struct ClipSnapshot {
     pub actual_end_us: u64,
     pub video_packets: Vec<VideoPacket>,
     pub audio_tracks: HashMap<u8, Vec<AudioPacket>>,
+    pub cached_sps: Option<Vec<u8>>,
+    pub cached_pps: Option<Vec<u8>>,
 }
 
 /// Zero-SSD-wear in-memory GOP-aligned ring buffer for encoded video and multi-track audio packets.
@@ -36,6 +38,8 @@ pub struct RamRingBuffer {
     current_bytes: usize,
     video: VecDeque<VideoPacket>,
     audio: HashMap<u8, VecDeque<AudioPacket>>,
+    cached_sps: Option<Vec<u8>>,
+    cached_pps: Option<Vec<u8>>,
 }
 
 impl RamRingBuffer {
@@ -46,10 +50,30 @@ impl RamRingBuffer {
             current_bytes: 0,
             video: VecDeque::new(),
             audio: HashMap::new(),
+            cached_sps: None,
+            cached_pps: None,
         }
     }
 
+    pub fn set_codec_headers(&mut self, sps: Vec<u8>, pps: Vec<u8>) {
+        self.cached_sps = (!sps.is_empty()).then_some(sps);
+        self.cached_pps = (!pps.is_empty()).then_some(pps);
+    }
+
+    pub fn cached_headers(&self) -> (Option<&[u8]>, Option<&[u8]>) {
+        (self.cached_sps.as_deref(), self.cached_pps.as_deref())
+    }
+
     pub fn push_video(&mut self, packet: VideoPacket) {
+        if packet.is_keyframe || self.cached_sps.is_none() || self.cached_pps.is_none() {
+            let (sps, pps) = extract_annexb_sps_pps_from_packet(&packet.payload);
+            if let Some(sps) = sps {
+                self.cached_sps = Some(sps);
+            }
+            if let Some(pps) = pps {
+                self.cached_pps = Some(pps);
+            }
+        }
         self.current_bytes = self.current_bytes.saturating_add(packet.payload.len());
         let latest_pts = packet.pts_us;
         self.video.push_back(packet);
@@ -76,6 +100,8 @@ impl RamRingBuffer {
         self.video.clear();
         self.audio.clear();
         self.current_bytes = 0;
+        self.cached_sps = None;
+        self.cached_pps = None;
     }
 
     /// Extracts a clean, keyframe-aligned slice covering `[requested_start_us, requested_end_us]`.
@@ -130,6 +156,8 @@ impl RamRingBuffer {
             actual_end_us,
             video_packets,
             audio_tracks,
+            cached_sps: self.cached_sps.clone(),
+            cached_pps: self.cached_pps.clone(),
         })
     }
 
@@ -173,6 +201,51 @@ impl RamRingBuffer {
             }
         }
     }
+}
+
+fn extract_annexb_sps_pps_from_packet(data: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+
+    while i + 2 < data.len() {
+        if data[i] == 0x00 && data[i + 1] == 0x00 {
+            if i + 3 < data.len() && data[i + 2] == 0x00 && data[i + 3] == 0x01 {
+                starts.push((i, i + 4));
+                i += 4;
+                continue;
+            } else if data[i + 2] == 0x01 {
+                starts.push((i, i + 3));
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let mut sps: Option<Vec<u8>> = None;
+    let mut pps: Option<Vec<u8>> = None;
+
+    for idx in 0..starts.len() {
+        let payload_start = starts[idx].1;
+        let payload_end = if idx + 1 < starts.len() {
+            starts[idx + 1].0
+        } else {
+            data.len()
+        };
+        if payload_start < payload_end {
+            let nal = &data[payload_start..payload_end];
+            match nal[0] & 0x1F {
+                7 if sps.is_none() => sps = Some(nal.to_vec()),
+                8 if pps.is_none() => pps = Some(nal.to_vec()),
+                _ => {}
+            }
+            if sps.is_some() && pps.is_some() {
+                break;
+            }
+        }
+    }
+
+    (sps, pps)
 }
 
 #[cfg(test)]
@@ -230,5 +303,55 @@ mod tests {
             });
         }
         assert!(buf.current_bytes() <= 4096);
+    }
+
+    #[test]
+    fn retains_cached_sps_pps_after_initial_keyframe_eviction() {
+        let mut buf = RamRingBuffer::new(10, 10 * 1024 * 1024);
+
+        let expected_sps = vec![0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9];
+        let expected_pps = vec![0x68, 0xEB, 0xE3, 0xCB];
+
+        let mut initial_idr = Vec::new();
+        initial_idr.extend_from_slice(&[0, 0, 0, 1]);
+        initial_idr.extend_from_slice(&expected_sps);
+        initial_idr.extend_from_slice(&[0, 0, 1]);
+        initial_idr.extend_from_slice(&expected_pps);
+        initial_idr.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x01]);
+
+        buf.push_video(VideoPacket {
+            pts_us: 0,
+            dts_us: 0,
+            is_keyframe: true,
+            payload: initial_idr,
+        });
+
+        // Push 20s of subsequent IDR + P packets without SPS/PPS so the initial IDR is evicted.
+        for sec in 1..=20u64 {
+            buf.push_video(VideoPacket {
+                pts_us: sec * 1_000_000,
+                dts_us: sec * 1_000_000,
+                is_keyframe: true,
+                payload: vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x02],
+            });
+            buf.push_video(VideoPacket {
+                pts_us: sec * 1_000_000 + 500_000,
+                dts_us: sec * 1_000_000 + 500_000,
+                is_keyframe: false,
+                payload: vec![0, 0, 0, 1, 0x41, 0x9A, 0x11],
+            });
+        }
+
+        let snap = buf.snapshot(0, 20_000_000).expect("snapshot");
+        assert!(snap.actual_start_us >= 10_000_000, "initial IDR should have been evicted");
+        assert_eq!(snap.cached_sps.as_deref(), Some(expected_sps.as_slice()));
+        assert_eq!(snap.cached_pps.as_deref(), Some(expected_pps.as_slice()));
+        assert_eq!(
+            buf.cached_headers(),
+            (Some(expected_sps.as_slice()), Some(expected_pps.as_slice()))
+        );
+
+        buf.clear();
+        assert_eq!(buf.cached_headers(), (None, None));
     }
 }
