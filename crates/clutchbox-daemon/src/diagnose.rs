@@ -219,7 +219,12 @@ fn append_windows_diagnostics(out: &mut String) {
                                         .iter()
                                         .filter_map(|m| {
                                             if m.RefreshRate.Denominator > 0 {
-                                                Some(m.RefreshRate.Numerator / m.RefreshRate.Denominator)
+                                                Some(
+                                                    (f64::from(m.RefreshRate.Numerator)
+                                                        / f64::from(m.RefreshRate.Denominator))
+                                                    .round()
+                                                        as u32,
+                                                )
                                             } else {
                                                 None
                                             }

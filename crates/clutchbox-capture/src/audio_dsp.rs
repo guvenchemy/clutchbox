@@ -5,7 +5,18 @@ pub const TARGET_CHANNELS: u16 = 2;
 pub enum SampleFormat {
     Float32,
     Int16,
+    Int24,
     Int32,
+}
+
+impl SampleFormat {
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            SampleFormat::Int16 => 2,
+            SampleFormat::Int24 => 3,
+            SampleFormat::Float32 | SampleFormat::Int32 => 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,10 +50,7 @@ pub fn convert_to_48k_stereo_i16(
     }
 
     let ch = usize::from(fmt.channels);
-    let bytes_per_sample = match fmt.sample_format {
-        SampleFormat::Int16 => 2usize,
-        SampleFormat::Float32 | SampleFormat::Int32 => 4usize,
-    };
+    let bytes_per_sample = fmt.sample_format.bytes_per_sample();
     let expected_bytes = num_frames.saturating_mul(ch).saturating_mul(bytes_per_sample);
     if raw.len() < expected_bytes {
         return vec![0i16; out_frames * usize::from(TARGET_CHANNELS)];
@@ -61,6 +69,12 @@ pub fn convert_to_48k_stereo_i16(
                 SampleFormat::Int16 => {
                     f32::from(i16::from_le_bytes([raw[off], raw[off + 1]])) / 32768.0
                 }
+                SampleFormat::Int24 => {
+                    let b0 = i32::from(raw[off]);
+                    let b1 = i32::from(raw[off + 1]) << 8;
+                    let b2 = i32::from(raw[off + 2] as i8) << 16;
+                    ((b0 | b1 | b2) as f32) / 8_388_608.0
+                }
                 SampleFormat::Int32 => {
                     (i32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
                         as f32)
@@ -75,10 +89,36 @@ pub fn convert_to_48k_stereo_i16(
                 (m, m)
             }
             2 => (read_ch(0), read_ch(1)),
-            _ => {
-                // Standard surround downmix: FL/FR + 0.707 * Center (channel 2).
+            3 => {
                 let c = read_ch(2) * 0.707_106_77;
                 ((read_ch(0) + c).clamp(-1.0, 1.0), (read_ch(1) + c).clamp(-1.0, 1.0))
+            }
+            4 => {
+                // Quad (FL, FR, RL, RR)
+                let l = read_ch(0) + read_ch(2) * 0.707_106_77;
+                let r = read_ch(1) + read_ch(3) * 0.707_106_77;
+                (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+            }
+            _ => {
+                // 5.1 / 7.1 surround downmix:
+                // 0=FL, 1=FR, 2=FC, 3=LFE (skipped), 4=RL, 5=RR, 6=SL, 7=SR
+                let c = read_ch(2) * 0.707_106_77;
+                let mut l = read_ch(0) + c + read_ch(4) * 0.707_106_77;
+                let mut r = read_ch(1) + c + (if ch > 5 { read_ch(5) * 0.707_106_77 } else { 0.0 });
+                if ch > 6 {
+                    l += read_ch(6) * 0.707_106_77;
+                }
+                if ch > 7 {
+                    r += read_ch(7) * 0.707_106_77;
+                }
+                for extra in 8..ch {
+                    if extra % 2 == 0 {
+                        l += read_ch(extra) * 0.5;
+                    } else {
+                        r += read_ch(extra) * 0.5;
+                    }
+                }
+                (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
             }
         };
         stereo_in.push(l);
@@ -154,5 +194,44 @@ mod tests {
         let down = convert_to_48k_stereo_i16(&frame, fmt, 1, false);
         assert_eq!(down.len(), 2);
         assert!(down[0] > down[1]);
+    }
+
+    #[test]
+    fn converts_24bit_signed_le_pcm_without_ub() {
+        let fmt = PcmInputFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            sample_format: SampleFormat::Int24,
+        };
+        // Frame 0: L = +0.5 (0x400000 -> [0x00, 0x00, 0x40]), R = -0.5 (0xC00000 -> [0x00, 0x00, 0xC0])
+        // Frame 1: L = max positive (0x7FFFFF -> [0xFF, 0xFF, 0x7F]), R = min negative (0x800000 -> [0x00, 0x00, 0x80])
+        let raw = vec![
+            0x00, 0x00, 0x40, 0x00, 0x00, 0xC0,
+            0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80,
+        ];
+        let out = convert_to_48k_stereo_i16(&raw, fmt, 2, false);
+        assert_eq!(out.len(), 4);
+        assert!((out[0] - 16384).abs() <= 1, "got {}", out[0]);
+        assert!((out[1] + 16384).abs() <= 1, "got {}", out[1]);
+        assert_eq!(out[2], 32767);
+        assert_eq!(out[3], -32767);
+    }
+
+    #[test]
+    fn surround_downmix_preserves_rear_and_side_channels() {
+        let fmt = PcmInputFormat {
+            sample_rate: 48_000,
+            channels: 8,
+            sample_format: SampleFormat::Float32,
+        };
+        // 7.1 frame with silent fronts/center/LFE and active RL (ch 4) + SR (ch 7).
+        let mut frame = Vec::new();
+        for ch_val in [0.0f32, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.25] {
+            frame.extend_from_slice(&ch_val.to_le_bytes());
+        }
+        let down = convert_to_48k_stereo_i16(&frame, fmt, 1, false);
+        assert_eq!(down.len(), 2);
+        assert!(down[0] > 10_000, "rear-left channel must be audible in left stereo, got {}", down[0]);
+        assert!(down[1] > 5_000, "side-right channel must be audible in right stereo, got {}", down[1]);
     }
 }

@@ -19,6 +19,8 @@ pub enum HotkeyError {
     UnknownToken(String),
     #[error("hotkey must contain a main key (e.g. 'Alt+F10')")]
     MissingKey,
+    #[error("failed to register global hotkey '{0}' (may conflict with another app like NVIDIA ShadowPlay)")]
+    RegistrationFailed(String),
 }
 
 /// Parses human-readable hotkey strings like `"Alt+F10"`, `"Ctrl+Shift+F9"`, `"F8"`.
@@ -86,26 +88,74 @@ fn parse_vk(key: &str) -> Option<u32> {
     }
 }
 
+/// Handle to a running global hotkey listener. Stops and unregisters the hotkey on drop.
+pub struct HotkeyHandle {
+    #[cfg(windows)]
+    thread_id: u32,
+    #[cfg(windows)]
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HotkeyHandle {
+    #[allow(unused_mut)]
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        #[cfg(windows)]
+        if let Some(handle) = self.join_handle.take() {
+            unsafe {
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for HotkeyHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// Spawns a global OS hotkey listener that sends `()` on `tx` whenever the hotkey is pressed.
-pub fn spawn_global_hotkey(spec: &str, tx: mpsc::Sender<()>) -> Result<(), HotkeyError> {
+pub fn spawn_global_hotkey(spec: &str, tx: mpsc::Sender<()>) -> Result<HotkeyHandle, HotkeyError> {
     let parsed = parse_hotkey(spec)?;
 
     #[cfg(windows)]
     {
         let label = spec.to_string();
-        std::thread::Builder::new()
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
+        let join_handle = std::thread::Builder::new()
             .name("clutchbox-hotkey".into())
-            .spawn(move || run_windows_hotkey_loop(parsed, &label, tx))
-            .ok();
+            .spawn(move || run_windows_hotkey_loop(parsed, &label, tx, ready_tx))
+            .map_err(|err| HotkeyError::RegistrationFailed(format!("{spec}: {err}")))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(thread_id)) => Ok(HotkeyHandle {
+                thread_id,
+                join_handle: Some(join_handle),
+            }),
+            Ok(Err(_err_msg)) => {
+                let _ = join_handle.join();
+                Err(HotkeyError::RegistrationFailed(spec.to_string()))
+            }
+            Err(_) => {
+                let _ = join_handle.join();
+                Err(HotkeyError::RegistrationFailed(spec.to_string()))
+            }
+        }
     }
 
     #[cfg(not(windows))]
     {
         let _ = (parsed, tx);
         tracing::debug!(hotkey = spec, "Global hotkey listener is Windows-only; skipped on non-Windows host");
+        Ok(HotkeyHandle {})
     }
-
-    Ok(())
 }
 
 /// Plays a subtle system notification chime when a clip is saved.
@@ -119,7 +169,13 @@ pub fn play_clip_chime() {
 }
 
 #[cfg(windows)]
-fn run_windows_hotkey_loop(hk: ParsedHotkey, label: &str, tx: mpsc::Sender<()>) {
+fn run_windows_hotkey_loop(
+    hk: ParsedHotkey,
+    label: &str,
+    tx: mpsc::Sender<()>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<u32, String>>,
+) {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
         MOD_SHIFT, MOD_WIN,
@@ -146,15 +202,23 @@ fn run_windows_hotkey_loop(hk: ParsedHotkey, label: &str, tx: mpsc::Sender<()>) 
     unsafe {
         if let Err(err) = RegisterHotKey(None, HOTKEY_ID, mods, hk.vk) {
             tracing::warn!(hotkey = label, ?err, "Failed to register global hotkey");
+            let _ = ready_tx.send(Err(err.to_string()));
             return;
         }
+        let thread_id = GetCurrentThreadId();
+        let _ = ready_tx.send(Ok(thread_id));
         tracing::info!(hotkey = label, "Global manual replay hotkey registered");
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
             if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID as usize {
-                if tx.blocking_send(()).is_err() {
-                    break;
+                match tx.try_send(()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
+                    Err(mpsc::error::TrySendError::Closed(())) => break,
                 }
             }
         }
@@ -178,5 +242,13 @@ mod tests {
 
         assert!(parse_hotkey("Alt+").is_err());
         assert!(parse_hotkey("").is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_spawn_returns_stoppable_handle() {
+        let (tx, _rx) = mpsc::channel(4);
+        let handle = spawn_global_hotkey("Alt+F10", tx).expect("non-windows handle");
+        handle.stop();
     }
 }

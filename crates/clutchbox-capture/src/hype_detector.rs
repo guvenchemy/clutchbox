@@ -7,7 +7,7 @@ const CHANNEL_ACTIVE_TIMEOUT_MS: u64 = 10_000;
 const MIN_ABSOLUTE_ACTIVE_MS: u64 = 600;
 const DIP_REARM_MS: u64 = 40;
 const MODULATION_DB_SWING: f64 = 3.0;
-const ACTIVE_PRESENCE_DB: f64 = -60.0;
+const ACTIVE_PRESENCE_DB: f64 = -44.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HypeTrigger {
@@ -115,8 +115,11 @@ impl ChannelState {
 
         let excited = db >= (self.floor_db + params.delta_db) && db >= params.min_abs_db;
         if !excited {
-            // Adapt noise floor slowly only on quiet frames so loud bursts don't lift the floor.
-            self.floor_db = (self.floor_db * 0.98 + db * 0.02).clamp(-70.0, -25.0);
+            // Time-aware noise-floor EMA (~1s time constant) with ceiling at -34 dBFS so
+            // continuous speech doesn't lock out genuine laughter/shouts.
+            let dt_s = (dur_ms.max(1) as f64) / 1000.0;
+            let alpha = (1.0 - (-dt_s).exp()).clamp(0.005, 0.25);
+            self.floor_db = (self.floor_db * (1.0 - alpha) + db * alpha).clamp(-65.0, -34.0);
         }
 
         let mut is_burst = false;
@@ -492,5 +495,45 @@ mod tests {
         let trigger = feed_laughter_pattern(&mut det, TRACK_MIC, 1_000, 8)
             .expect("solo mic laughter should trigger when comms is silent/inactive");
         assert_eq!(trigger.detail, "Mikrofon kahkaha/coşku");
+    }
+
+    #[test]
+    fn ambient_mic_noise_does_not_force_dual_channel_mode() {
+        let mut det = HypeDetector::new(HypeDetectorConfig {
+            enabled: true,
+            sensitivity: HypeSensitivity::Medium,
+            cooldown_secs: 60,
+            require_both_channels_when_available: true,
+        });
+
+        let frames_20ms = 960;
+        // ~ -55 dBFS ambient room noise on mic (0.0025 * 0.707 -> -55.05 dBFS)
+        let ambient_mic = make_stereo_tone(frames_20ms, 0.0025);
+        let loud = make_stereo_tone(frames_20ms, 0.35);
+        let gap = make_stereo_tone(frames_20ms, 0.004);
+
+        let mut t = 0u64;
+        let mut trigger = None;
+        // 7 cycles = 1680ms active + 3+ bursts: passes solo threshold (1500ms),
+        // would fail dual-channel solo fallback (2400ms) if ambient noise falsely activated mic.
+        for _ in 0..7 {
+            for _ in 0..12 {
+                let _ = det.feed_pcm_stereo_f32(TRACK_MIC, &ambient_mic, 48_000, t);
+                if let Some(tr) = det.feed_pcm_stereo_f32(TRACK_COMMS, &loud, 48_000, t) {
+                    trigger = trigger.or(Some(tr));
+                }
+                t += 20;
+            }
+            for _ in 0..4 {
+                let _ = det.feed_pcm_stereo_f32(TRACK_MIC, &ambient_mic, 48_000, t);
+                if let Some(tr) = det.feed_pcm_stereo_f32(TRACK_COMMS, &gap, 48_000, t) {
+                    trigger = trigger.or(Some(tr));
+                }
+                t += 20;
+            }
+        }
+
+        let tr = trigger.expect("ambient -55 dBFS mic noise must not block solo Discord hype trigger");
+        assert_eq!(tr.detail, "Discord kahkaha/coşku");
     }
 }

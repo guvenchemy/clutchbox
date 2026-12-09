@@ -44,6 +44,7 @@ pub fn describe_audio_tracks(config: &AudioConfig, game: Option<GameKind>) -> Ve
         };
         tracks.push(AudioTrackMeta {
             track_index: TRACK_GAME,
+            stream_index: None,
             name: "Game".into(),
             source: src.into(),
         });
@@ -51,6 +52,7 @@ pub fn describe_audio_tracks(config: &AudioConfig, game: Option<GameKind>) -> Ve
     if config.comms_track_enabled {
         tracks.push(AudioTrackMeta {
             track_index: TRACK_COMMS,
+            stream_index: None,
             name: "Comms".into(),
             source: config.comms_process_name.clone(),
         });
@@ -58,6 +60,7 @@ pub fn describe_audio_tracks(config: &AudioConfig, game: Option<GameKind>) -> Ve
     if config.mic_track_enabled {
         tracks.push(AudioTrackMeta {
             track_index: TRACK_MIC,
+            stream_index: None,
             name: "Microphone".into(),
             source: config
                 .mic_device_name

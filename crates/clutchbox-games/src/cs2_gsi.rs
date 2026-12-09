@@ -108,12 +108,43 @@ impl Cs2StateTracker {
 
         let provider_id = payload.provider.as_ref().and_then(|p| p.steamid.as_deref());
         let player_id = payload.player.as_ref().and_then(|p| p.steamid.as_deref());
-        let is_local_player = !matches!((provider_id, player_id), (Some(prov), Some(pl)) if prov != pl);
+        let is_local_player = match (provider_id, player_id) {
+            (Some(prov), Some(pl)) => prov == pl,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+
+        let current_map = payload.map.as_ref().and_then(|m| m.name.clone());
+        let current_round = payload.map.as_ref().and_then(|m| m.round);
+        let current_bomb = payload.round.as_ref().and_then(|r| r.bomb.clone());
+
+        // Re-seed on map change BEFORE bomb transition emission so map change never emits stale bomb events.
+        if self.initialized && current_map.is_some() && current_map != self.last_map {
+            self.last_map = current_map;
+            self.last_round = current_round;
+            self.last_bomb_state = current_bomb;
+            if let Some(player) = payload.player.as_ref().filter(|_| is_local_player) {
+                let state = player.state.as_ref();
+                let stats = player.match_stats.as_ref();
+                self.last_round_kills = state.and_then(|s| s.round_kills).unwrap_or(0);
+                self.last_round_killhs = state.and_then(|s| s.round_killhs).unwrap_or(0);
+                self.last_total_kills = stats.and_then(|s| s.kills).unwrap_or(0);
+                self.last_deaths = stats.and_then(|s| s.deaths).unwrap_or(0);
+                self.last_mvps = stats.and_then(|s| s.mvps).unwrap_or(0);
+            } else {
+                self.initialized = false;
+                self.last_round_kills = 0;
+                self.last_round_killhs = 0;
+                self.last_total_kills = 0;
+                self.last_deaths = 0;
+                self.last_mvps = 0;
+            }
+            return Vec::new();
+        }
 
         let ctx = build_cs2_context(payload, self.last_map.as_deref(), is_local_player);
 
         // Track round bomb transitions regardless of whether local player is alive.
-        let current_bomb = payload.round.as_ref().and_then(|r| r.bomb.clone());
         if self.initialized && current_bomb != self.last_bomb_state {
             match current_bomb.as_deref() {
                 Some("planted") => {
@@ -152,9 +183,6 @@ impl Cs2StateTracker {
             return events;
         }
 
-        let current_map = payload.map.as_ref().and_then(|m| m.name.clone());
-        let current_round = payload.map.as_ref().and_then(|m| m.round);
-
         let state = player.state.as_ref();
         let stats = player.match_stats.as_ref();
 
@@ -166,8 +194,8 @@ impl Cs2StateTracker {
         let deaths = stats.and_then(|s| s.deaths).unwrap_or(self.last_deaths);
         let mvps = stats.and_then(|s| s.mvps).unwrap_or(self.last_mvps);
 
-        // Seed state on first payload or map change so mid-match attach never spams fake events.
-        if !self.initialized || (current_map.is_some() && current_map != self.last_map) {
+        // Seed state on first payload so mid-match attach never spams fake events.
+        if !self.initialized {
             self.initialized = true;
             self.last_map = current_map;
             self.last_round = current_round;
@@ -179,11 +207,18 @@ impl Cs2StateTracker {
             return Vec::new();
         }
 
-        // Reset per-round counters when moving to a new round.
+        // Preserve carried-over round_kills when round increments without total_kills increasing.
+        let mut round_transition = false;
         if current_round.is_some() && current_round != self.last_round {
+            round_transition = true;
             self.last_round = current_round;
-            self.last_round_kills = 0;
-            self.last_round_killhs = 0;
+            if total_kills == self.last_total_kills {
+                self.last_round_kills = round_kills;
+                self.last_round_killhs = round_killhs;
+            } else {
+                self.last_round_kills = 0;
+                self.last_round_killhs = 0;
+            }
         }
 
         let active_weapon = active_weapon_info(player.weapons.as_ref());
@@ -200,10 +235,19 @@ impl Cs2StateTracker {
             );
         };
 
-        // Detect kills via round_kills (immediate) or total_kills increase.
-        let kill_delta = round_kills
-            .saturating_sub(self.last_round_kills)
-            .max(total_kills.saturating_sub(self.last_total_kills));
+        // Detect kills via total_kills increase or non-stale round_kills increase.
+        let stale_carryover = round_transition && total_kills <= self.last_total_kills;
+        let kill_detected = total_kills > self.last_total_kills
+            || (round_kills > self.last_round_kills
+                && total_kills >= self.last_total_kills
+                && !stale_carryover);
+        let kill_delta = if kill_detected {
+            round_kills
+                .saturating_sub(self.last_round_kills)
+                .max(total_kills.saturating_sub(self.last_total_kills))
+        } else {
+            0
+        };
 
         if kill_delta > 0 {
             let clean_weapon = pretty_cs2_weapon_name(weapon_name);
@@ -559,6 +603,55 @@ mod tests {
                 weapon: Some("AWP".into()),
                 match_info: Some("11-9".into()),
             })
+        );
+    }
+
+    #[test]
+    fn round_transition_with_stale_round_kills_does_not_emit_false_kill() {
+        let mut tracker = Cs2StateTracker::new();
+
+        let seed = make_payload("76561198000000001", 3, 0, 0, 5, "weapon_ak47", "Rifle", 0);
+        assert!(tracker.process(&seed, 1_000).is_empty());
+
+        let k1 = make_payload("76561198000000001", 3, 1, 0, 6, "weapon_ak47", "Rifle", 0);
+        assert!(!tracker.process(&k1, 2_000).is_empty());
+
+        let k2 = make_payload("76561198000000001", 3, 2, 1, 7, "weapon_ak47", "Rifle", 0);
+        assert!(!tracker.process(&k2, 3_000).is_empty());
+
+        // Round 4 starts, but CS2 GSI still reports stale round_kills=2 with total_kills=7.
+        let r4_stale = make_payload("76561198000000001", 4, 2, 1, 7, "weapon_ak47", "Rifle", 0);
+        assert!(
+            tracker.process(&r4_stale, 4_000).is_empty(),
+            "stale round_kills on round transition must not emit a false kill"
+        );
+
+        // Next tick resets round_kills to 0.
+        let r4_reset = make_payload("76561198000000001", 4, 0, 0, 7, "weapon_ak47", "Rifle", 0);
+        assert!(tracker.process(&r4_reset, 5_000).is_empty());
+
+        // Subsequent real kill in round 4 fires normally (as 1K, not 2K).
+        let r4_kill = make_payload("76561198000000001", 4, 1, 1, 8, "weapon_ak47", "Rifle", 0);
+        let evs = tracker.process(&r4_kill, 6_000);
+        let kinds: Vec<EventKind> = evs.iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&EventKind::Cs2Kill));
+        assert!(kinds.contains(&EventKind::Cs2Headshot));
+        assert!(!kinds.contains(&EventKind::Cs2DoubleKill));
+    }
+
+    #[test]
+    fn missing_player_steamid_is_rejected_when_provider_present() {
+        let mut tracker = Cs2StateTracker::new();
+
+        let seed = make_payload("76561198000000001", 1, 0, 0, 0, "weapon_ak47", "Rifle", 0);
+        assert!(tracker.process(&seed, 1_000).is_empty());
+
+        let mut missing_player_id =
+            make_payload("76561198000000001", 1, 1, 1, 1, "weapon_ak47", "Rifle", 0);
+        missing_player_id.player.as_mut().unwrap().steamid = None;
+        assert!(
+            tracker.process(&missing_player_id, 2_000).is_empty(),
+            "payload with provider.steamid but missing player.steamid must not emit player kills"
         );
     }
 }

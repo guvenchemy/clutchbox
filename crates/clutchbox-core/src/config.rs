@@ -158,8 +158,9 @@ pub enum VideoCodec {
 impl VideoCodec {
     pub fn bitrate_multiplier(self) -> f64 {
         match self {
-            Self::H264 => 1.0,
-            Self::Auto | Self::Hevc => 0.72,
+            // Current pipeline encodes H.264; keep Auto at 1.0 so default 1080p60 uses full target bitrate.
+            Self::Auto | Self::H264 => 1.0,
+            Self::Hevc => 0.72,
             Self::Av1 => 0.60,
         }
     }
@@ -251,9 +252,9 @@ impl Default for ClippingConfig {
 }
 
 impl ClippingConfig {
-    /// Required RAM ring buffer duration in seconds to safely cover both auto-clips and manual replay.
+    /// Required RAM ring buffer duration in seconds to safely cover both auto-clips (including chain window) and manual replay.
     pub fn required_buffer_secs(&self) -> u32 {
-        let auto_needed = self.max_clip_secs + self.pre_roll_secs + 4;
+        let auto_needed = self.max_clip_secs + self.pre_roll_secs + self.chain_window_secs + 4;
         let manual_needed = self.manual_replay_secs + 4;
         auto_needed.max(manual_needed)
     }
@@ -559,5 +560,18 @@ mod tests {
         let cfg = AppConfig::default();
         let est = cfg.estimate_ring_buffer_mib();
         assert!(est > 70.0 && est < 200.0, "unexpected estimate: {est}");
+    }
+
+    #[test]
+    fn auto_codec_uses_full_h264_bitrate_and_buffer_includes_chain_window() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.video.codec, VideoCodec::Auto);
+        assert!((cfg.video.effective_bitrate_mbps() - 16.0).abs() < f64::EPSILON);
+
+        let expected_secs = cfg.clipping.max_clip_secs
+            + cfg.clipping.pre_roll_secs
+            + cfg.clipping.chain_window_secs
+            + 4;
+        assert_eq!(cfg.clipping.required_buffer_secs(), expected_secs);
     }
 }

@@ -3,7 +3,7 @@
 ;   iscc /DAppVersion=1.0.0 /DDistDir=..\dist\windows-x86_64 /DIconFile=..\apps\clutchbox-viewer\src-tauri\icons\icon.ico /DOutputDir=..\dist\installer installer\clutchbox.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.2.1"
 #endif
 #ifndef DistDir
   #define DistDir "..\dist\windows-x86_64"
@@ -73,18 +73,46 @@ var
   KilledAny: Boolean;
 begin
   KilledAny := False;
-  if Exec('taskkill.exe', '/F /IM clutchbox-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  if Exec('taskkill.exe', '/F /T /IM clutchbox-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
     if ResultCode = 0 then
       KilledAny := True;
   end;
-  if Exec('taskkill.exe', '/F /IM clutchbox-viewer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  if Exec('taskkill.exe', '/F /T /IM clutchbox-viewer.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
     if ResultCode = 0 then
       KilledAny := True;
   end;
   if KilledAny then
     Sleep(250);
+end;
+
+function IsWebView2Installed: Boolean;
+var
+  Version: String;
+begin
+  Result := False;
+  if RegQueryStringValue(HKLM32, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Version) and (Version <> '') then
+    Result := True
+  else if RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Version) and (Version <> '') then
+    Result := True
+  else if RegQueryStringValue(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Version) and (Version <> '') then
+    Result := True;
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  if not IsWebView2Installed then
+  begin
+    SuppressibleMsgBox(
+      'Microsoft Edge WebView2 Runtime was not detected on this system.' + #13#10 + #13#10 +
+      'ClutchBox Viewer requires WebView2 Runtime to display its interface (pre-installed on Windows 11, optional on Windows 10).' + #13#10 + #13#10 +
+      'Installation will continue normally. If ClutchBox Viewer fails to open, please install the Evergreen Standalone Installer from:' + #13#10 +
+      'https://developer.microsoft.com/en-us/microsoft-edge/webview2/',
+      mbInformation, MB_OK, IDOK
+    );
+  end;
+  Result := True;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

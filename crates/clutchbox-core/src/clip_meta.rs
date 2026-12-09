@@ -33,7 +33,12 @@ pub struct ClipMetadata {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AudioTrackMeta {
+    /// Logical track ID (0 = Game, 1 = Comms/Discord, 2 = Microphone).
     pub track_index: u8,
+    /// Actual 0-based audio stream index inside the `.mp4` (`0:a:{stream_index}`).
+    /// `None` for legacy sidecars created before v0.2.1 (falls back to Vec position).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_index: Option<u8>,
     pub name: String,
     pub source: String,
 }

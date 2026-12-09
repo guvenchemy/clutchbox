@@ -56,8 +56,14 @@ impl RamRingBuffer {
     }
 
     pub fn set_codec_headers(&mut self, sps: Vec<u8>, pps: Vec<u8>) {
-        self.cached_sps = (!sps.is_empty()).then_some(sps);
-        self.cached_pps = (!pps.is_empty()).then_some(pps);
+        self.cache_sps_pps(sps, pps);
+    }
+
+    pub fn cache_sps_pps(&mut self, sps: Vec<u8>, pps: Vec<u8>) {
+        if sps.len() >= 4 && !pps.is_empty() {
+            self.cached_sps = Some(sps);
+            self.cached_pps = Some(pps);
+        }
     }
 
     pub fn cached_headers(&self) -> (Option<&[u8]>, Option<&[u8]>) {
@@ -161,6 +167,19 @@ impl RamRingBuffer {
         })
     }
 
+    fn drop_leading_non_keyframes_if_another_kf_exists(&mut self) {
+        if self.video.iter().any(|p| p.is_keyframe) {
+            while let Some(front) = self.video.front() {
+                if front.is_keyframe {
+                    break;
+                }
+                if let Some(removed) = self.video.pop_front() {
+                    self.current_bytes = self.current_bytes.saturating_sub(removed.payload.len());
+                }
+            }
+        }
+    }
+
     fn evict_old(&mut self, latest_pts_us: u64) {
         let cutoff_us = latest_pts_us.saturating_sub(self.max_duration_us);
 
@@ -186,18 +205,46 @@ impl RamRingBuffer {
             if let Some(removed) = self.video.pop_front() {
                 self.current_bytes = self.current_bytes.saturating_sub(removed.payload.len());
             }
+            if over_mem {
+                self.drop_leading_non_keyframes_if_another_kf_exists();
+            }
         }
 
         let earliest_video_pts = self.video.front().map(|p| p.pts_us).unwrap_or(cutoff_us);
+        let audio_cutoff_us = earliest_video_pts.max(cutoff_us);
         for queue in self.audio.values_mut() {
             while let Some(front) = queue.front() {
-                if front.pts_us < earliest_video_pts {
+                if front.pts_us < audio_cutoff_us {
                     if let Some(removed) = queue.pop_front() {
                         self.current_bytes = self.current_bytes.saturating_sub(removed.payload.len());
                     }
                 } else {
                     break;
                 }
+            }
+        }
+
+        // Hard memory enforcement: drop oldest audio packets across all tracks first,
+        // then oldest video packets if no audio packets remain.
+        while self.current_bytes > self.max_bytes {
+            let oldest_track = self
+                .audio
+                .iter()
+                .filter_map(|(&track_id, q)| q.front().map(|p| (p.pts_us, track_id)))
+                .min_by_key(|&(pts, _)| pts)
+                .map(|(_, track_id)| track_id);
+
+            if let Some(track_id) = oldest_track {
+                if let Some(removed) = self.audio.get_mut(&track_id).and_then(|q| q.pop_front()) {
+                    self.current_bytes = self.current_bytes.saturating_sub(removed.payload.len());
+                }
+            } else if self.video.len() > 1 {
+                if let Some(removed) = self.video.pop_front() {
+                    self.current_bytes = self.current_bytes.saturating_sub(removed.payload.len());
+                }
+                self.drop_leading_non_keyframes_if_another_kf_exists();
+            } else {
+                break;
             }
         }
     }
@@ -235,7 +282,7 @@ fn extract_annexb_sps_pps_from_packet(data: &[u8]) -> (Option<Vec<u8>>, Option<V
         if payload_start < payload_end {
             let nal = &data[payload_start..payload_end];
             match nal[0] & 0x1F {
-                7 if sps.is_none() => sps = Some(nal.to_vec()),
+                7 if sps.is_none() && nal.len() >= 4 => sps = Some(nal.to_vec()),
                 8 if pps.is_none() => pps = Some(nal.to_vec()),
                 _ => {}
             }
@@ -353,5 +400,50 @@ mod tests {
 
         buf.clear();
         assert_eq!(buf.cached_headers(), (None, None));
+    }
+
+    #[test]
+    fn enforces_hard_byte_budget_when_video_stalls_and_audio_streams() {
+        let mut buf = RamRingBuffer::new(30, 4096);
+        buf.push_video(VideoPacket {
+            pts_us: 0,
+            dts_us: 0,
+            is_keyframe: true,
+            payload: vec![0xAA; 512],
+        });
+
+        for i in 0..200u64 {
+            buf.push_audio(AudioPacket {
+                track_id: (i % 2) as u8,
+                pts_us: i * 100_000,
+                payload: vec![0xBB; 256],
+            });
+            assert!(
+                buf.current_bytes() <= 4096,
+                "current_bytes {} exceeded max_bytes 4096 at step {i}",
+                buf.current_bytes()
+            );
+        }
+        assert_eq!(buf.video_packet_count(), 1);
+    }
+
+    #[test]
+    fn cache_sps_pps_ignores_malformed_short_sps() {
+        let mut buf = RamRingBuffer::new(10, 1024 * 1024);
+        buf.cache_sps_pps(vec![0x67, 0x64, 0x00], vec![0x68, 0xEB]);
+        assert_eq!(buf.cached_headers(), (None, None));
+
+        // Short SPS inside Annex-B packet is also ignored.
+        buf.push_video(VideoPacket {
+            pts_us: 0,
+            dts_us: 0,
+            is_keyframe: true,
+            payload: vec![0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x68, 0xEB],
+        });
+        assert_eq!(buf.cached_headers().0, None);
+
+        buf.cache_sps_pps(vec![0x67, 0x64, 0x00, 0x2A], vec![0x68, 0xEB]);
+        assert!(buf.cached_headers().0.is_some());
+        assert!(buf.cached_headers().1.is_some());
     }
 }

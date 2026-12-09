@@ -11,6 +11,8 @@ use std::process::Command;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioMixTrack {
     pub track_index: u8,
+    #[serde(default)]
+    pub stream_index: Option<u8>,
     pub gain: f32,
     pub muted: bool,
 }
@@ -36,8 +38,21 @@ pub struct TrimExportResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewAudioTrack {
     pub track_index: u8,
+    pub stream_index: u8,
     pub name: String,
     pub filename: String,
+}
+
+fn ffmpeg_command(ffmpeg: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 /// Locates `ffmpeg` next to the running executable first, then falls back to `PATH`.
@@ -114,7 +129,9 @@ pub fn build_ffmpeg_trim_mix_args(
         let has_audio = req.tracks.is_empty() || !active.is_empty();
         let audio_kbps: u32 = if !has_audio {
             0
-        } else if raw_mb <= 10.5 && duration >= 40.0 {
+        } else if max_mb <= 10.5 && duration >= 150.0 {
+            64
+        } else if max_mb <= 10.5 && duration >= 40.0 {
             96
         } else {
             128
@@ -122,7 +139,7 @@ pub fn build_ffmpeg_trim_mix_args(
 
         let total_kbps = (max_mb * 0.94 * 8192.0) / duration;
         let video_kbps = (total_kbps - f64::from(audio_kbps))
-            .clamp(250.0, 25_000.0)
+            .clamp(120.0, 25_000.0)
             .round() as u32;
         let maxrate_kbps = ((video_kbps as f64) * 1.2).round() as u32;
         let bufsize_kbps = video_kbps.saturating_mul(2);
@@ -142,7 +159,12 @@ pub fn build_ffmpeg_trim_mix_args(
             "yuv420p".to_string(),
         ]);
 
-        if video_kbps < 1400 && duration >= 30.0 {
+        if video_kbps < 500 && duration >= 30.0 {
+            args.extend([
+                "-vf".to_string(),
+                "scale=-2:min(480\\,ih)".to_string(),
+            ]);
+        } else if video_kbps < 1400 && duration >= 30.0 {
             args.extend([
                 "-vf".to_string(),
                 "scale=-2:min(720\\,ih)".to_string(),
@@ -195,7 +217,8 @@ pub fn build_ffmpeg_trim_mix_args(
             }
             1 => {
                 let t = active[0];
-                let filter = format!("[0:a:{}]volume={:.3}[aout]", t.track_index, t.gain);
+                let sidx = t.stream_index.unwrap_or(t.track_index);
+                let filter = format!("[0:a:{sidx}]volume={:.3}[aout]", t.gain);
                 args.extend([
                     "-filter_complex".to_string(),
                     filter,
@@ -211,11 +234,8 @@ pub fn build_ffmpeg_trim_mix_args(
                 let mut filter = String::new();
                 let mut mix_inputs = String::new();
                 for (k, t) in active.iter().enumerate() {
-                    let _ = write!(
-                        filter,
-                        "[0:a:{}]volume={:.3}[a{k}];",
-                        t.track_index, t.gain
-                    );
+                    let sidx = t.stream_index.unwrap_or(t.track_index);
+                    let _ = write!(filter, "[0:a:{sidx}]volume={:.3}[a{k}];", t.gain);
                     let _ = write!(mix_inputs, "[a{k}]");
                 }
                 let _ = write!(
@@ -260,7 +280,7 @@ pub fn export_trimmed_clip(clips_dir: &Path, req: &TrimExportRequest) -> Result<
     let output_path = exports_dir.join(&filename);
 
     let args = build_ffmpeg_trim_mix_args(&input_path, &output_path, req)?;
-    let output = Command::new(&ffmpeg)
+    let output = ffmpeg_command(&ffmpeg)
         .args(&args)
         .output()
         .with_context(|| format!("failed to invoke ffmpeg at {}", ffmpeg.display()))?;
@@ -298,7 +318,8 @@ pub fn extract_preview_audio_tracks(
     let mut results = Vec::with_capacity(track_metas.len());
 
     for (pos, meta) in track_metas.iter().enumerate() {
-        let filename = format!("{clip_hash}_track_{pos}.m4a");
+        let stream_idx = meta.stream_index.unwrap_or(pos as u8);
+        let filename = format!("{clip_hash}_track_{}_s{stream_idx}.m4a", meta.track_index);
         let cached_path = cache_dir.join(&filename);
 
         let cache_fresh = match (fs::metadata(&cached_path), input_mtime) {
@@ -323,8 +344,8 @@ pub fn extract_preview_audio_tracks(
                 }
             };
 
-            let stream_spec = format!("0:a:{pos}");
-            let output = Command::new(&ffmpeg)
+            let stream_spec = format!("0:a:{stream_idx}");
+            let output = ffmpeg_command(&ffmpeg)
                 .args(["-y", "-i"])
                 .arg(&input_path)
                 .args(["-vn", "-map", &stream_spec, "-c:a", "copy"])
@@ -334,22 +355,52 @@ pub fn extract_preview_audio_tracks(
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                bail!(
-                    "ffmpeg failed extracting preview track {pos} ({}): {}",
-                    meta.name,
-                    stderr.trim()
+                tracing::warn!(
+                    track_index = meta.track_index,
+                    stream_index = stream_idx,
+                    name = %meta.name,
+                    status = %output.status,
+                    stderr = %stderr.trim(),
+                    "Skipping preview audio track after ffmpeg extraction error"
                 );
+                let _ = fs::remove_file(&cached_path);
+                continue;
             }
         }
 
         results.push(PreviewAudioTrack {
-            track_index: pos as u8,
+            track_index: meta.track_index,
+            stream_index: stream_idx,
             name: meta.name.clone(),
             filename,
         });
     }
 
     Ok(results)
+}
+
+/// Removes cached preview audio `.m4a` files belonging to `clip_id` from `cache_dir`.
+pub fn cleanup_preview_cache_for_clip(cache_dir: &Path, clip_id: &str) {
+    if !cache_dir.is_dir() {
+        return;
+    }
+    let prefix = format!("{}_track_", stable_clip_hash(clip_id));
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name.starts_with(&prefix) && name.ends_with(".m4a") {
+            if let Err(err) = fs::remove_file(entry.path()) {
+                tracing::warn!(
+                    ?err,
+                    path = %entry.path().display(),
+                    "Failed to remove orphaned preview audio cache file"
+                );
+            }
+        }
+    }
 }
 
 fn build_export_filename(input_path: &Path, requested_name: Option<&str>) -> String {
@@ -412,11 +463,13 @@ mod tests {
             vec![
                 AudioMixTrack {
                     track_index: 0,
+                    stream_index: None,
                     gain: 1.25,
                     muted: false,
                 },
                 AudioMixTrack {
                     track_index: 1,
+                    stream_index: None,
                     gain: 1.0,
                     muted: true,
                 },
@@ -446,16 +499,19 @@ mod tests {
             vec![
                 AudioMixTrack {
                     track_index: 0,
+                    stream_index: None,
                     gain: 1.0,
                     muted: false,
                 },
                 AudioMixTrack {
                     track_index: 1,
+                    stream_index: None,
                     gain: 0.75,
                     muted: false,
                 },
                 AudioMixTrack {
                     track_index: 2,
+                    stream_index: None,
                     gain: 0.5,
                     muted: false,
                 },
@@ -488,11 +544,13 @@ mod tests {
             vec![
                 AudioMixTrack {
                     track_index: 0,
+                    stream_index: None,
                     gain: 1.0,
                     muted: true,
                 },
                 AudioMixTrack {
                     track_index: 1,
+                    stream_index: None,
                     gain: 0.0,
                     muted: false,
                 },
@@ -564,6 +622,7 @@ mod tests {
         let mut req = base_req(
             vec![AudioMixTrack {
                 track_index: 0,
+                stream_index: None,
                 gain: 1.0,
                 muted: false,
             }],
@@ -585,5 +644,86 @@ mod tests {
             .windows(2)
             .any(|w| w == ["-vf", "scale=-2:min(720\\,ih)"]));
         assert!(args.windows(2).any(|w| w == ["-b:a", "96k"]));
+    }
+
+    #[test]
+    fn maps_sparse_logical_track_via_stream_index() {
+        let req = base_req(
+            vec![AudioMixTrack {
+                track_index: 2,
+                stream_index: Some(0),
+                gain: 1.0,
+                muted: false,
+            }],
+            false,
+        );
+
+        let args = build_ffmpeg_trim_mix_args(Path::new("in.mp4"), Path::new("out.mp4"), &req)
+            .unwrap();
+
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-filter_complex", "[0:a:0]volume=1.000[aout]"]));
+    }
+
+    #[test]
+    fn builds_discord_10mb_budget_args_stays_under_limit_for_260s_clip() {
+        let mut req = base_req(
+            vec![AudioMixTrack {
+                track_index: 0,
+                stream_index: Some(0),
+                gain: 1.0,
+                muted: false,
+            }],
+            false,
+        );
+        req.start_secs = 0.0;
+        req.end_secs = 260.0;
+        req.target_max_mb = Some(10.0);
+
+        let args = build_ffmpeg_trim_mix_args(Path::new("in.mp4"), Path::new("out.mp4"), &req)
+            .unwrap();
+
+        let bv_idx = args.iter().position(|a| a == "-b:v").unwrap();
+        let video_kbps: f64 = args[bv_idx + 1].trim_end_matches('k').parse().unwrap();
+        let ba_idx = args.iter().position(|a| a == "-b:a").unwrap();
+        let audio_kbps: f64 = args[ba_idx + 1].trim_end_matches('k').parse().unwrap();
+
+        assert_eq!(audio_kbps, 64.0);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-vf", "scale=-2:min(480\\,ih)"]));
+        let estimated_mb = (video_kbps + audio_kbps) * 260.0 / 8192.0;
+        assert!(
+            estimated_mb <= 10.0,
+            "expected estimated size <= 10.0 MB, got {estimated_mb:.3} MB"
+        );
+    }
+
+    #[test]
+    fn cleanup_preview_cache_removes_only_matching_clip_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "clutchbox_exporter_cleanup_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target_hash = stable_clip_hash("CS2/ace.mp4");
+        let other_hash = stable_clip_hash("LoL/penta.mp4");
+        let f1 = dir.join(format!("{target_hash}_track_0_s0.m4a"));
+        let f2 = dir.join(format!("{target_hash}_track_2_s1.m4a"));
+        let keep = dir.join(format!("{other_hash}_track_0_s0.m4a"));
+        fs::write(&f1, b"a").unwrap();
+        fs::write(&f2, b"b").unwrap();
+        fs::write(&keep, b"c").unwrap();
+
+        cleanup_preview_cache_for_clip(&dir, "CS2/ace.mp4");
+
+        assert!(!f1.exists());
+        assert!(!f2.exists());
+        assert!(keep.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

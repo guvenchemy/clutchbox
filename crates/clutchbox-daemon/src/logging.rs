@@ -49,7 +49,17 @@ impl RotatingFileState {
             let _ = fs::remove_file(&self.backup_path);
         }
         if self.log_path.exists() {
-            fs::rename(&self.log_path, &self.backup_path)?;
+            if let Err(_rename_err) = fs::rename(&self.log_path, &self.backup_path) {
+                // If another reader prevents renaming, truncate the active file instead of growing unboundedly.
+                let truncated = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&self.log_path)?;
+                self.file = Some(truncated);
+                self.current_bytes = 0;
+                return Ok(());
+            }
         }
         let fresh = OpenOptions::new()
             .create(true)
@@ -266,6 +276,29 @@ mod tests {
         assert_eq!(backup_contents.as_bytes(), first_chunk);
         assert!(active_contents.contains("second-line-exceeds-limit-and-triggers-rotation"));
         assert!(active_contents.contains("newest-preserved-line"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_falls_back_to_truncate_when_rename_fails() {
+        let dir = unique_temp_dir("log_rotate_fallback");
+        let log_path = dir.join("clutchbox.log");
+        let backup_path = dir.join("clutchbox.log.1");
+        fs::create_dir_all(&backup_path).expect("create blocking dir");
+        fs::write(backup_path.join("lock.txt"), b"busy").expect("populate blocking dir");
+
+        let mut writer = RotatingLogWriter::new(&log_path, 40).expect("create rotating log writer");
+        writer
+            .write_all(b"0123456789abcdef0123456789abcdef\n")
+            .expect("first write");
+        writer
+            .write_all(b"truncated-fresh-line\n")
+            .expect("second write falls back to truncate");
+        writer.flush().expect("flush");
+
+        let active_contents = fs::read_to_string(&log_path).expect("read active log");
+        assert_eq!(active_contents, "truncated-fresh-line\n");
 
         let _ = fs::remove_dir_all(&dir);
     }

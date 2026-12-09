@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -33,9 +34,11 @@ struct TrayStatusState {
     tooltip: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TrayHandle {
     state: Arc<Mutex<TrayStatusState>>,
+    thread_id: Arc<AtomicU32>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TrayHandle {
@@ -46,6 +49,8 @@ impl TrayHandle {
                 status_text: DEFAULT_STATUS_TEXT.to_string(),
                 tooltip: DEFAULT_TOOLTIP.to_string(),
             })),
+            thread_id: Arc::new(AtomicU32::new(0)),
+            thread: None,
         }
     }
 
@@ -66,19 +71,48 @@ impl TrayHandle {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         (guard.status_text.clone(), guard.tooltip.clone())
     }
+
+    pub fn shutdown(&mut self) {
+        #[cfg(windows)]
+        {
+            let tid = self.thread_id.swap(0, std::sync::atomic::Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        tid,
+                        windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// Spawns the lightweight native Windows system tray on a dedicated Win32 message thread.
 /// On non-Windows hosts this is a clean no-op that still returns a working `TrayHandle`.
 pub fn spawn_system_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) -> TrayHandle {
-    let handle = TrayHandle::new();
+    #[allow(unused_mut)]
+    let mut handle = TrayHandle::new();
 
     #[cfg(windows)]
     {
         let state = Arc::clone(&handle.state);
-        let _ = std::thread::Builder::new()
+        let thread_id = Arc::clone(&handle.thread_id);
+        handle.thread = std::thread::Builder::new()
             .name("clutchbox-tray".into())
-            .spawn(move || run_windows_tray(init, tx, state));
+            .spawn(move || run_windows_tray(init, tx, state, thread_id))
+            .ok();
     }
 
     #[cfg(not(windows))]
@@ -137,9 +171,12 @@ fn run_windows_tray(
     init: TrayInit,
     tx: mpsc::Sender<TrayAction>,
     state: Arc<Mutex<TrayStatusState>>,
+    thread_id: Arc<AtomicU32>,
 ) {
+    use std::sync::atomic::Ordering;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, GetMessageW, KillTimer, SetTimer, TranslateMessage, MSG,
     };
@@ -254,13 +291,19 @@ fn run_windows_tray(
         })
         .ok();
 
-    // 1s timer ensures the tray message thread wakes periodically to apply status updates on-thread.
+    // 1s timer ensures the tray message thread wakes periodically to apply status updates on-thread
+    // and guarantees this thread's Win32 message queue exists before publishing `thread_id`.
     let timer_id = unsafe { SetTimer(None, 0, 1000, None) };
+    thread_id.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
 
     // Standard Win32 message loop required for Shell_NotifyIconW tray menu events.
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
 
@@ -290,6 +333,7 @@ fn run_windows_tray(
             let _ = KillTimer(None, timer_id);
         }
     }
+    thread_id.store(0, Ordering::SeqCst);
 }
 
 #[cfg(test)]

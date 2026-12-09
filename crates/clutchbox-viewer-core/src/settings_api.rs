@@ -77,7 +77,10 @@ pub fn discover_steam_roots() -> Vec<PathBuf> {
 
 /// Loads `config.toml` from `config_path` (creating defaults if absent) and returns UI payload.
 pub fn load_settings(config_path: &Path) -> Result<SettingsPayload> {
-    let config = AppConfig::load_or_create(config_path)?;
+    let mut config = AppConfig::load_or_create(config_path)?;
+    if let Some(reg_enabled) = crate::autostart::is_windows_autostart_enabled() {
+        config.general.start_with_windows = reg_enabled;
+    }
     Ok(SettingsPayload {
         estimated_ram_mib: config.estimate_ring_buffer_mib(),
         config_path: config_path.to_string_lossy().into_owned(),

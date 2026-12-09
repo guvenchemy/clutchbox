@@ -21,7 +21,8 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HMODULE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
@@ -51,12 +52,13 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MFSTARTUP_NOSOCKET, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MFSTARTUP_NOSOCKET, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -72,10 +74,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
 };
 
-const NV12_POOL_SIZE: usize = 4;
+const NV12_POOL_SIZE: usize = 8;
 
 // Standard Microsoft Media Foundation HRESULT / event / CodecAPI constants (mferror.h / mfobjects.h / codecapi.h).
 const MF_E_NO_EVENTS_AVAILABLE: HRESULT = HRESULT(0xC00D3E8C_u32 as i32);
+const MF_E_TRANSFORM_STREAM_CHANGE: HRESULT = HRESULT(0xC00D6D61_u32 as i32);
 const MF_E_TRANSFORM_NEED_MORE_INPUT: HRESULT = HRESULT(0xC00D6D72_u32 as i32);
 const ME_TRANSFORM_NEED_INPUT: u32 = 600;
 const ME_TRANSFORM_HAVE_OUTPUT: u32 = 601;
@@ -86,6 +89,8 @@ const CODECAPI_RATE_CONTROL_MODE: GUID = GUID::from_u128(0x1c0608e9_370c_4710_8a
 const CODECAPI_MEAN_BITRATE: GUID = GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
 const CODECAPI_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
 const CODECAPI_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+const CODECAPI_DEFAULT_B_PICTURE_COUNT: GUID =
+    GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
 
 pub fn list_monitors() -> Vec<MonitorInfo> {
     let mut monitors = Vec::new();
@@ -93,31 +98,34 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
             return monitors;
         };
-        let Ok(adapter) = factory.EnumAdapters(0) else {
-            return monitors;
-        };
-        let mut i = 0u32;
-        while let Ok(output) = adapter.EnumOutputs(i) {
-            if let Ok(desc) = output.GetDesc() {
-                let end = desc
-                    .DeviceName
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(desc.DeviceName.len());
-                let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
-                let coords = desc.DesktopCoordinates;
-                let width = (coords.right - coords.left).max(0) as u32;
-                let height = (coords.bottom - coords.top).max(0) as u32;
-                let is_primary = coords.left == 0 && coords.top == 0;
-                monitors.push(MonitorInfo {
-                    index: i,
-                    name,
-                    width,
-                    height,
-                    is_primary,
-                });
+        let mut global_idx = 0u32;
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters(adapter_idx) {
+            let mut output_idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(output_idx) {
+                if let Ok(desc) = output.GetDesc() {
+                    let end = desc
+                        .DeviceName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.DeviceName.len());
+                    let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                    let coords = desc.DesktopCoordinates;
+                    let width = (coords.right - coords.left).max(0) as u32;
+                    let height = (coords.bottom - coords.top).max(0) as u32;
+                    let is_primary = coords.left == 0 && coords.top == 0;
+                    monitors.push(MonitorInfo {
+                        index: global_idx,
+                        name,
+                        width,
+                        height,
+                        is_primary,
+                    });
+                    global_idx += 1;
+                }
+                output_idx += 1;
             }
-            i += 1;
+            adapter_idx += 1;
         }
     }
     monitors
@@ -149,7 +157,7 @@ pub fn start(
                 return;
             }
 
-            match Pipeline::init(&options) {
+            match Pipeline::init(&options, &ring_buffer) {
                 Ok(mut pipeline) => {
                     let info = pipeline.info.clone();
                     let _ = init_tx.send(Ok(info));
@@ -160,7 +168,7 @@ pub fn start(
                         &thread_stop,
                         &thread_counters,
                     );
-                    pipeline.shutdown();
+                    pipeline.shutdown(&ring_buffer, clock_start, &thread_counters);
                 }
                 Err(err) => {
                     let _ = init_tx.send(Err(err));
@@ -377,7 +385,11 @@ struct MfH264Encoder {
 }
 
 impl MfH264Encoder {
-    unsafe fn new(device: &ID3D11Device, options: &CaptureOptions) -> Result<Self> {
+    unsafe fn new(
+        device: &ID3D11Device,
+        options: &CaptureOptions,
+        ring_buffer: &Arc<Mutex<RamRingBuffer>>,
+    ) -> Result<Self> {
         let mut reset_token = 0u32;
         let mut dm_opt: Option<IMFDXGIDeviceManager> = None;
         MFCreateDXGIDeviceManager(&mut reset_token, &mut dm_opt)
@@ -431,7 +443,7 @@ impl MfH264Encoder {
         mft.SetInputType(0, &in_type, 0)
             .context("MFT SetInputType(NV12) failed")?;
 
-        // Best-effort ICodecAPI tuning (CBR + GOP interval + low latency).
+        // Best-effort ICodecAPI tuning (CBR + GOP interval + low latency + disable B-frames).
         if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
             let gop_frames = options.fps.saturating_mul(options.keyframe_interval_secs.max(1));
             let v_cbr = VARIANT::from(0u32); // eAVEncCommonRateControlMode_CBR = 0
@@ -442,6 +454,12 @@ impl MfH264Encoder {
             let _ = codec_api.SetValue(&CODECAPI_GOP_SIZE, &v_gop);
             let v_lowlat = VARIANT::from(true);
             let _ = codec_api.SetValue(&CODECAPI_LOW_LATENCY_MODE, &v_lowlat);
+            let v_bframes = VARIANT::from(0u32);
+            let _ = codec_api.SetValue(&CODECAPI_DEFAULT_B_PICTURE_COUNT, &v_bframes);
+        }
+
+        if let Ok(curr_out) = mft.GetOutputCurrentType(0) {
+            cache_mft_sequence_header(&curr_out, ring_buffer);
         }
 
         let out_info = mft.GetOutputStreamInfo(0)?;
@@ -497,12 +515,13 @@ impl MfH264Encoder {
     ) -> Result<()> {
         if self.event_gen.is_some() {
             // Drain any pending async MFT events first.
-            self.poll_async_events(false, ring_buffer, clock_start, counters)?;
+            self.poll_async_events(ring_buffer, clock_start, counters)?;
 
-            // Wait briefly for an METransformNeedInput token if none are available yet.
+            // Poll non-blockingly for an METransformNeedInput token up to 25ms.
             let wait_deadline = Instant::now() + Duration::from_millis(25);
             while self.need_input_credits == 0 && Instant::now() < wait_deadline {
-                self.poll_async_events(true, ring_buffer, clock_start, counters)?;
+                std::thread::sleep(Duration::from_millis(1));
+                self.poll_async_events(ring_buffer, clock_start, counters)?;
             }
             if self.need_input_credits == 0 {
                 debug!("Encoder busy; dropping one input frame to keep live pacing");
@@ -521,7 +540,7 @@ impl MfH264Encoder {
 
         if self.event_gen.is_some() {
             self.need_input_credits = self.need_input_credits.saturating_sub(1);
-            self.poll_async_events(false, ring_buffer, clock_start, counters)?;
+            self.poll_async_events(ring_buffer, clock_start, counters)?;
         } else {
             self.drain_sync_outputs(ring_buffer, clock_start, counters)?;
         }
@@ -531,7 +550,6 @@ impl MfH264Encoder {
 
     unsafe fn poll_async_events(
         &mut self,
-        blocking_once: bool,
         ring_buffer: &Arc<Mutex<RamRingBuffer>>,
         clock_start: Instant,
         counters: &CaptureCounters,
@@ -540,11 +558,7 @@ impl MfH264Encoder {
             return Ok(());
         };
 
-        let mut flags = if blocking_once {
-            MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)
-        } else {
-            MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT_VAL)
-        };
+        let flags = MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT_VAL);
 
         loop {
             match event_gen.GetEvent(flags) {
@@ -558,11 +572,6 @@ impl MfH264Encoder {
                             let _ = self.read_one_output(ring_buffer, clock_start, counters);
                         }
                         _ => {}
-                    }
-                    // After the first event (even if blocking_once), switch to non-blocking drain.
-                    flags = MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(MF_EVENT_FLAG_NO_WAIT_VAL);
-                    if blocking_once && self.need_input_credits > 0 {
-                        break;
                     }
                 }
                 Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
@@ -655,6 +664,23 @@ impl MfH264Encoder {
                 }
                 Ok(true)
             }
+            Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                debug!("H.264 MFT signaled MF_E_TRANSFORM_STREAM_CHANGE; renegotiating output type");
+                let new_type = self
+                    .mft
+                    .GetOutputAvailableType(0, 0)
+                    .context("MFT GetOutputAvailableType after stream change failed")?;
+                self.mft
+                    .SetOutputType(0, &new_type, 0)
+                    .context("MFT SetOutputType after stream change failed")?;
+                let out_info = self.mft.GetOutputStreamInfo(0)?;
+                let provide_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+                self.mft_provides_samples = (out_info.dwFlags & provide_mask) != 0;
+                self.output_buf_size = out_info.cbSize.max(1024 * 1024);
+                cache_mft_sequence_header(&new_type, ring_buffer);
+                Ok(true)
+            }
             Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(false),
             Err(err) => {
                 debug!(?err, "MFT ProcessOutput returned non-fatal status");
@@ -663,8 +689,72 @@ impl MfH264Encoder {
         }
     }
 
-    unsafe fn shutdown(&self) {
+    unsafe fn shutdown(
+        &mut self,
+        ring_buffer: &Arc<Mutex<RamRingBuffer>>,
+        clock_start: Instant,
+        counters: &CaptureCounters,
+    ) {
         let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut drained = 0usize;
+        while drained < 32 && Instant::now() < deadline {
+            if self.event_gen.is_some() {
+                let prev_packets = counters.packets_encoded.load(Ordering::Relaxed);
+                let _ = self.poll_async_events(ring_buffer, clock_start, counters);
+                if counters.packets_encoded.load(Ordering::Relaxed) > prev_packets {
+                    drained += 1;
+                    continue;
+                }
+                match self.read_one_output(ring_buffer, clock_start, counters) {
+                    Ok(true) => {
+                        drained += 1;
+                    }
+                    _ => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            } else {
+                match self.read_one_output(ring_buffer, clock_start, counters) {
+                    Ok(true) => {
+                        drained += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
+unsafe fn cache_mft_sequence_header(
+    media_type: &IMFMediaType,
+    ring_buffer: &Arc<Mutex<RamRingBuffer>>,
+) {
+    let Ok(blob_len) = media_type.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) else {
+        return;
+    };
+    if blob_len == 0 {
+        return;
+    }
+    let mut blob = vec![0u8; blob_len as usize];
+    let mut actual_len = blob_len;
+    if media_type
+        .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, Some(&mut actual_len))
+        .is_err()
+    {
+        return;
+    }
+    blob.truncate(actual_len as usize);
+    if let Some((sps, pps)) = crate::annexb::extract_h264_sps_pps([blob.as_slice()]) {
+        debug!(
+            sps_len = sps.len(),
+            pps_len = pps.len(),
+            "Cached out-of-band H.264 SPS/PPS from MFT sequence header"
+        );
+        let mut rb = ring_buffer.lock().expect("ring buffer lock poisoned");
+        rb.cache_sps_pps(sps, pps);
     }
 }
 
@@ -830,13 +920,60 @@ unsafe fn create_d3d11_and_duplication(
     u32,
     u32,
 )> {
+    let factory = CreateDXGIFactory1::<IDXGIFactory1>().context("CreateDXGIFactory1 failed")?;
+
+    let mut first_match: Option<(u32, IDXGIAdapter, IDXGIOutput)> = None;
+    let mut target_match: Option<(u32, IDXGIAdapter, IDXGIOutput)> = None;
+
+    let mut global_idx = 0u32;
+    let mut adapter_idx = 0u32;
+    while let Ok(adapter) = factory.EnumAdapters(adapter_idx) {
+        let mut output_idx = 0u32;
+        while let Ok(output) = adapter.EnumOutputs(output_idx) {
+            if output.GetDesc().is_ok() {
+                if first_match.is_none() {
+                    first_match = Some((adapter_idx, adapter.clone(), output.clone()));
+                }
+                if global_idx == options.monitor_index {
+                    target_match = Some((adapter_idx, adapter.clone(), output.clone()));
+                    break;
+                }
+                global_idx += 1;
+            }
+            output_idx += 1;
+        }
+        if target_match.is_some() {
+            break;
+        }
+        adapter_idx += 1;
+    }
+
+    let (chosen_adapter_idx, chosen_adapter, output) = match target_match {
+        Some(m) => m,
+        None => {
+            if options.monitor_index != 0 {
+                warn!(
+                    monitor_index = options.monitor_index,
+                    "Configured DXGI monitor_index out of range; falling back to monitor 0"
+                );
+            }
+            first_match.ok_or_else(|| anyhow!("failed to open DXGI monitor #0"))?
+        }
+    };
+
     let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
     let mut device_opt: Option<ID3D11Device> = None;
     let mut context_opt: Option<ID3D11DeviceContext> = None;
 
+    let (adapter_param, driver_type) = if chosen_adapter_idx > 0 {
+        (Some(&chosen_adapter), D3D_DRIVER_TYPE_UNKNOWN)
+    } else {
+        (None, D3D_DRIVER_TYPE_HARDWARE)
+    };
+
     D3D11CreateDevice(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
+        adapter_param,
+        driver_type,
         HMODULE::default(),
         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         Some(&feature_levels),
@@ -855,24 +992,6 @@ unsafe fn create_d3d11_and_duplication(
     }
 
     let dxgi_device: IDXGIDevice = device.cast()?;
-    let adapter: IDXGIAdapter = dxgi_device.GetAdapter()?;
-    let output: IDXGIOutput = match adapter.EnumOutputs(options.monitor_index) {
-        Ok(out) => out,
-        Err(err) => {
-            if options.monitor_index != 0 {
-                warn!(
-                    monitor_index = options.monitor_index,
-                    ?err,
-                    "Configured DXGI monitor_index out of range; falling back to monitor 0"
-                );
-                adapter
-                    .EnumOutputs(0)
-                    .context("failed to open fallback DXGI monitor #0")?
-            } else {
-                return Err(err).context("failed to open DXGI monitor #0");
-            }
-        }
-    };
     let output1: IDXGIOutput1 = output.cast()?;
 
     let out_desc = output1.GetDesc().ok();
@@ -883,44 +1002,56 @@ unsafe fn create_d3d11_and_duplication(
         .map(|d| (d.DesktopCoordinates.bottom - d.DesktopCoordinates.top).max(1) as u32)
         .unwrap_or(options.height.max(1));
 
-    let prefer_wgc =
-        options.capture_mode == CaptureSourceMode::GameWindow && options.target_game.is_some();
+    let prefer_wgc = is_prefer_wgc(options);
 
-    let (dupl, src_w, src_h) = match output1.DuplicateOutput(&device) {
-        Ok(dupl) => {
-            let dupl_desc = dupl.GetDesc();
-            (
-                Some(dupl),
-                dupl_desc.ModeDesc.Width.max(1),
-                dupl_desc.ModeDesc.Height.max(1),
-            )
-        }
-        Err(err) if prefer_wgc => {
-            debug!(?err, "DuplicateOutput failed while WGC mode is preferred");
-            (None, fallback_w, fallback_h)
-        }
-        Err(err) => {
-            return Err(err).context("IDXGIOutput1::DuplicateOutput failed");
+    // Never create DXGI desktop duplication in GameWindow privacy mode.
+    let (dupl, src_w, src_h) = if prefer_wgc {
+        (None, fallback_w, fallback_h)
+    } else {
+        match output1.DuplicateOutput(&device) {
+            Ok(dupl) => {
+                let dupl_desc = dupl.GetDesc();
+                (
+                    Some(dupl),
+                    dupl_desc.ModeDesc.Width.max(1),
+                    dupl_desc.ModeDesc.Height.max(1),
+                )
+            }
+            Err(err) => {
+                return Err(err).context("IDXGIOutput1::DuplicateOutput failed");
+            }
         }
     };
 
     Ok((device, context, dxgi_device, output1, dupl, src_w, src_h))
 }
 
+fn is_prefer_wgc(options: &CaptureOptions) -> bool {
+    options.capture_mode == CaptureSourceMode::GameWindow && options.target_game.is_some()
+}
+
+enum CaptureFrameOutcome {
+    Captured(usize),
+    NoNewFrame,
+    ResetAndWait,
+}
+
 struct Pipeline {
     device: ID3D11Device,
+    dxgi_device: IDXGIDevice,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     output1: IDXGIOutput1,
     dupl: Option<IDXGIOutputDuplication>,
     wgc: Option<WgcWindowCapturer>,
+    last_wgc_retry: Instant,
     scaler: VideoScaler,
     encoder: MfH264Encoder,
     info: CaptureInfo,
 }
 
 impl Pipeline {
-    fn init(options: &CaptureOptions) -> Result<Self> {
+    fn init(options: &CaptureOptions, ring_buffer: &Arc<Mutex<RamRingBuffer>>) -> Result<Self> {
         unsafe {
             let (device, context, dxgi_device, output1, dupl, dxgi_w, dxgi_h) =
                 create_d3d11_and_duplication(options)?;
@@ -932,6 +1063,7 @@ impl Pipeline {
                 .cast()
                 .context("GPU driver does not expose ID3D11VideoContext")?;
 
+            let prefer_wgc = is_prefer_wgc(options);
             let wgc = match (options.capture_mode, options.target_game) {
                 (CaptureSourceMode::GameWindow, Some(game)) => {
                     match WgcWindowCapturer::try_init(&dxgi_device, game) {
@@ -945,10 +1077,10 @@ impl Pipeline {
                             Some(cap)
                         }
                         Err(err) => {
-                            warn!(
+                            info!(
                                 ?game,
                                 ?err,
-                                "WGC game-window capture unavailable; falling back to DXGI Desktop Duplication"
+                                "Waiting for game window to appear for WGC private capture"
                             );
                             None
                         }
@@ -957,8 +1089,8 @@ impl Pipeline {
                 _ => None,
             };
 
-            if wgc.is_none() && dupl.is_none() {
-                bail!("neither WGC window capture nor DXGI Desktop Duplication could be initialized");
+            if !prefer_wgc && dupl.is_none() {
+                bail!("DXGI Desktop Duplication could not be initialized");
             }
 
             let (src_w, src_h) = if let Some(ref w) = wgc {
@@ -979,16 +1111,18 @@ impl Pipeline {
                 options.scaling,
             )?;
 
-            let encoder = MfH264Encoder::new(&device, options)?;
+            let encoder = MfH264Encoder::new(&device, options, ring_buffer)?;
             let info = encoder.info.clone();
 
             Ok(Self {
                 device,
+                dxgi_device,
                 video_device,
                 video_context,
                 output1,
                 dupl,
                 wgc,
+                last_wgc_retry: Instant::now(),
                 scaler,
                 encoder,
                 info,
@@ -1006,6 +1140,7 @@ impl Pipeline {
     ) {
         let frame_interval = Duration::from_secs_f64(1.0 / f64::from(options.fps.max(1)));
         let dur_100ns = (10_000_000i64) / i64::from(options.fps.max(1));
+        let prefer_wgc = is_prefer_wgc(options);
         let mut frame_idx: u64 = 0;
         let mut last_valid_slot: Option<usize> = None;
         let mut next_frame_at = Instant::now();
@@ -1014,26 +1149,45 @@ impl Pipeline {
             let now = Instant::now();
             if now < next_frame_at {
                 let remaining = next_frame_at - now;
-                if remaining > Duration::from_millis(2) {
-                    std::thread::sleep(remaining - Duration::from_millis(1));
+                if remaining > Duration::from_micros(500) {
+                    std::thread::sleep(remaining);
+                    continue;
                 }
-                continue;
             }
             next_frame_at = (next_frame_at + frame_interval).max(Instant::now());
 
             let slot = (frame_idx as usize) % NV12_POOL_SIZE;
 
-            let captured_slot = unsafe { self.capture_one_frame(options, slot, frame_idx as u32) };
-            let active_slot = match captured_slot {
-                Ok(Some(s)) => {
+            let captured_outcome = unsafe {
+                self.capture_one_frame(options, slot, frame_idx as u32, &mut last_valid_slot)
+            };
+            let active_slot = match captured_outcome {
+                Ok(CaptureFrameOutcome::Captured(s)) => {
                     last_valid_slot = Some(s);
                     Some(s)
                 }
-                Ok(None) => last_valid_slot, // Static desktop: repeat last GPU NV12 texture for steady CFR.
+                Ok(CaptureFrameOutcome::NoNewFrame) => last_valid_slot,
+                Ok(CaptureFrameOutcome::ResetAndWait) => {
+                    last_valid_slot = None;
+                    None
+                }
                 Err(err) => {
-                    warn!(?err, "DXGI capture error; attempting duplication recovery");
-                    self.recover_duplication(options);
-                    last_valid_slot
+                    if prefer_wgc {
+                        warn!(
+                            ?err,
+                            "WGC capture error; resetting window capturer and waiting for re-attach (Alt-Tab privacy preserved)"
+                        );
+                        self.wgc = None;
+                        self.last_wgc_retry = Instant::now();
+                        last_valid_slot = None;
+                        None
+                    } else {
+                        warn!(?err, "DXGI capture error; attempting duplication recovery");
+                        if self.recover_duplication(options) {
+                            last_valid_slot = None;
+                        }
+                        last_valid_slot
+                    }
                 }
             };
 
@@ -1063,32 +1217,39 @@ impl Pipeline {
         options: &CaptureOptions,
         slot: usize,
         frame_idx: u32,
-    ) -> Result<Option<usize>> {
-        if let Some(wgc) = self.wgc.as_mut() {
-            let mut win_rect = RECT::default();
-            if GetWindowRect(wgc.hwnd, &mut win_rect).is_err() {
-                warn!("Captured game window closed; falling back to DXGI Desktop Duplication");
-                self.wgc = None;
-                if self.dupl.is_none() {
-                    self.recover_duplication(options);
+        last_valid_slot: &mut Option<usize>,
+    ) -> Result<CaptureFrameOutcome> {
+        let prefer_wgc = is_prefer_wgc(options);
+
+        if prefer_wgc {
+            if let Some(wgc) = self.wgc.as_mut() {
+                let mut win_rect = RECT::default();
+                if GetWindowRect(wgc.hwnd, &mut win_rect).is_err() {
+                    warn!("Captured game window closed or recreated; waiting for WGC re-attach (Alt-Tab privacy preserved)");
+                    self.wgc = None;
+                    self.last_wgc_retry = Instant::now();
+                    return Ok(CaptureFrameOutcome::ResetAndWait);
                 }
-            } else {
+
                 match wgc.frame_pool.TryGetNextFrame() {
                     Ok(frame) => {
-                        let res = (|| -> Result<Option<usize>> {
+                        let res = (|| -> Result<CaptureFrameOutcome> {
                             let content_size = frame.ContentSize()?;
                             if content_size.Width > 0
                                 && content_size.Height > 0
                                 && (content_size.Width != wgc.last_size.Width
                                     || content_size.Height != wgc.last_size.Height)
                             {
-                                let _ = wgc.frame_pool.Recreate(
+                                if let Err(err) = wgc.frame_pool.Recreate(
                                     &wgc.winrt_device,
                                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
                                     2,
                                     content_size,
-                                );
-                                wgc.last_size = content_size;
+                                ) {
+                                    debug!(?err, "WGC frame_pool.Recreate failed");
+                                } else {
+                                    wgc.last_size = content_size;
+                                }
                             }
 
                             let surface = frame.Surface()?;
@@ -1096,19 +1257,23 @@ impl Pipeline {
                             let tex: ID3D11Texture2D = access.GetInterface()?;
                             let mut desc = D3D11_TEXTURE2D_DESC::default();
                             tex.GetDesc(&mut desc);
-                            if desc.Width != self.scaler.src_w || desc.Height != self.scaler.src_h
-                            {
+
+                            let src_w = content_size.Width.min(desc.Width as i32).max(1) as u32;
+                            let src_h = content_size.Height.min(desc.Height as i32).max(1) as u32;
+
+                            if src_w != self.scaler.src_w || src_h != self.scaler.src_h {
                                 self.scaler = VideoScaler::new(
                                     &self.device,
                                     &self.video_device,
                                     &self.video_context,
-                                    desc.Width.max(1),
-                                    desc.Height.max(1),
+                                    src_w,
+                                    src_h,
                                     options.width,
                                     options.height,
                                     options.fps,
                                     options.scaling,
                                 )?;
+                                *last_valid_slot = None;
                             }
 
                             self.scaler.blit_to_slot(
@@ -1118,16 +1283,32 @@ impl Pipeline {
                                 slot,
                                 frame_idx,
                             )?;
-                            Ok(Some(slot))
+                            Ok(CaptureFrameOutcome::Captured(slot))
                         })();
                         let _ = frame.Close();
                         return res;
                     }
                     Err(_) => {
-                        return Ok(None);
+                        return Ok(CaptureFrameOutcome::NoNewFrame);
                     }
                 }
             }
+
+            if self.last_wgc_retry.elapsed() >= Duration::from_secs(1) {
+                self.last_wgc_retry = Instant::now();
+                if let Some(game) = options.target_game {
+                    if let Ok(cap) = WgcWindowCapturer::try_init(&self.dxgi_device, game) {
+                        info!(
+                            ?game,
+                            width = cap.last_size.Width,
+                            height = cap.last_size.Height,
+                            "WGC game-window capture attached (Alt-Tab desktop hidden)"
+                        );
+                        self.wgc = Some(cap);
+                    }
+                }
+            }
+            return Ok(CaptureFrameOutcome::NoNewFrame);
         }
 
         let Some(dupl) = self.dupl.as_ref() else {
@@ -1139,7 +1320,7 @@ impl Pipeline {
 
         match dupl.AcquireNextFrame(8, &mut frame_info, &mut resource_opt) {
             Ok(()) => {
-                let blit_result = (|| -> Result<Option<usize>> {
+                let blit_result = (|| -> Result<CaptureFrameOutcome> {
                     if let Some(res) = resource_opt {
                         let tex: ID3D11Texture2D = res.cast()?;
                         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -1156,6 +1337,7 @@ impl Pipeline {
                                 options.fps,
                                 options.scaling,
                             )?;
+                            *last_valid_slot = None;
                         }
                         self.scaler.blit_to_slot(
                             &self.video_device,
@@ -1164,14 +1346,14 @@ impl Pipeline {
                             slot,
                             frame_idx,
                         )?;
-                        return Ok(Some(slot));
+                        return Ok(CaptureFrameOutcome::Captured(slot));
                     }
-                    Ok(None)
+                    Ok(CaptureFrameOutcome::NoNewFrame)
                 })();
                 let _ = dupl.ReleaseFrame();
                 blit_result
             }
-            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
+            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(CaptureFrameOutcome::NoNewFrame),
             Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
                 bail!("DXGI_ERROR_ACCESS_LOST (display mode / fullscreen switch)")
             }
@@ -1179,7 +1361,8 @@ impl Pipeline {
         }
     }
 
-    fn recover_duplication(&mut self, options: &CaptureOptions) {
+    fn recover_duplication(&mut self, options: &CaptureOptions) -> bool {
+        let mut scaler_recreated = false;
         self.dupl = None;
         std::thread::sleep(Duration::from_millis(80));
         unsafe {
@@ -1201,6 +1384,7 @@ impl Pipeline {
                             options.scaling,
                         ) {
                             self.scaler = new_scaler;
+                            scaler_recreated = true;
                         }
                     }
                     self.dupl = Some(dupl);
@@ -1211,11 +1395,17 @@ impl Pipeline {
                 }
             }
         }
+        scaler_recreated
     }
 
-    fn shutdown(&self) {
+    fn shutdown(
+        &mut self,
+        ring_buffer: &Arc<Mutex<RamRingBuffer>>,
+        clock_start: Instant,
+        counters: &CaptureCounters,
+    ) {
         unsafe {
-            self.encoder.shutdown();
+            self.encoder.shutdown(ring_buffer, clock_start, counters);
         }
     }
 }

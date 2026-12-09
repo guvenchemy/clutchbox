@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows::core::{implement, Interface, GUID, HRESULT, PROPVARIANT};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, E_FAIL};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_NOTIMPL};
 use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, eCapture, eCommunications, eConsole, eRender, IAudioCaptureClient,
     IAudioClient, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
@@ -34,7 +34,8 @@ use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Audio, MFShutdown, MFStartup, MFTEnumEx, MFAudioFormat_AAC,
     MFAudioFormat_PCM, MFT_CATEGORY_AUDIO_ENCODER, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
@@ -52,9 +53,11 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 
 const MF_E_TRANSFORM_NEED_MORE_INPUT: HRESULT = HRESULT(0xC00D6D72_u32 as i32);
+const ERROR_NOT_SUPPORTED_HR: HRESULT = HRESULT(0x80070032_u32 as i32);
 const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const AAC_FRAME_SAMPLES: usize = 1024;
+const AAC_FRAME_DURATION_US: u64 = 21_333;
 const AAC_CHUNK_I16_LEN: usize = AAC_FRAME_SAMPLES * (TARGET_CHANNELS as usize);
 
 /// Exact Windows x86_64 C ABI layout for a stack-backed `VT_BLOB` `PROPVARIANT` (vt = 65).
@@ -215,45 +218,48 @@ fn run_track_supervisor(
     };
 
     let mut pcm_accum: Vec<i16> = Vec::with_capacity(AAC_CHUNK_I16_LEN * 4);
+    let mut hype_f32_buf: Vec<f32> = Vec::with_capacity(AAC_CHUNK_I16_LEN * 2);
+    let mut last_emitted_pts_us: Option<u64> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let open_res = match source {
-            AudioSourceKind::ProcessLoopback {
-                exe_name,
-                fallback_system,
-            } => {
-                if let Some(pid) = find_root_pid_by_exe(exe_name) {
-                    match unsafe { open_process_loopback(pid) } {
-                        Ok(cap) => {
-                            info!(track = track_name, exe = %exe_name, pid, "WASAPI Process Loopback attached");
-                            Ok(cap)
-                        }
-                        Err(err) => {
-                            warn!(track = track_name, exe = %exe_name, pid, ?err, "Process Loopback failed");
-                            if *fallback_system {
-                                warn!(track = track_name, "Falling back to system loopback");
-                                unsafe { open_system_loopback() }
-                            } else {
-                                Err(err)
+        let open_res: Result<(IAudioClient, IAudioCaptureClient, PcmInputFormat, Option<u32>, bool)> =
+            match source {
+                AudioSourceKind::ProcessLoopback {
+                    exe_name,
+                    fallback_system,
+                } => {
+                    if let Some(pid) = find_root_pid_by_exe(exe_name) {
+                        match unsafe { open_process_loopback(pid) } {
+                            Ok((c, cap, fmt)) => {
+                                info!(track = track_name, exe = %exe_name, pid, "WASAPI Process Loopback attached");
+                                Ok((c, cap, fmt, Some(pid), false))
+                            }
+                            Err(err) => {
+                                warn!(track = track_name, exe = %exe_name, pid, ?err, "Process Loopback failed");
+                                if *fallback_system && is_unsupported_os_error(&err) {
+                                    warn!(track = track_name, "Process Loopback unsupported on OS; falling back to system loopback");
+                                    unsafe { open_system_loopback() }
+                                        .map(|(c, cap, fmt)| (c, cap, fmt, None, true))
+                                } else {
+                                    Err(err)
+                                }
                             }
                         }
+                    } else {
+                        // Target process not running yet: wait quietly and retry (never leak system audio).
+                        sleep_interruptible(Duration::from_secs(2), stop_flag);
+                        continue;
                     }
-                } else if *fallback_system {
-                    debug!(track = track_name, exe = %exe_name, "Process not found yet; using system loopback");
-                    unsafe { open_system_loopback() }
-                } else {
-                    // Comms app (e.g. Discord) not running yet: wait quietly and retry.
-                    sleep_interruptible(Duration::from_secs(3), stop_flag);
-                    continue;
                 }
-            }
-            AudioSourceKind::SystemLoopback => unsafe { open_system_loopback() },
-            AudioSourceKind::Microphone { preferred_name } => {
-                unsafe { open_microphone(preferred_name.as_deref()) }
-            }
-        };
+                AudioSourceKind::SystemLoopback => unsafe { open_system_loopback() }
+                    .map(|(c, cap, fmt)| (c, cap, fmt, None, false)),
+                AudioSourceKind::Microphone { preferred_name } => {
+                    unsafe { open_microphone(preferred_name.as_deref()) }
+                        .map(|(c, cap, fmt)| (c, cap, fmt, None, false))
+                }
+            };
 
-        let (audio_client, capture_client, pcm_fmt) = match open_res {
+        let (audio_client, capture_client, pcm_fmt, attached_pid, os_unsupported) = match open_res {
             Ok(v) => v,
             Err(err) => {
                 warn!(track = track_name, ?err, "Could not open WASAPI stream; retrying in 3s");
@@ -279,7 +285,32 @@ fn run_track_supervisor(
             }
         }
 
+        let min_next_pts = last_emitted_pts_us.map_or(0, |p| p.saturating_add(AAC_FRAME_DURATION_US));
+        let mut stream_start_us = (clock_start.elapsed().as_micros() as u64).max(min_next_pts);
+        let mut stream_samples_emitted: u64 = 0;
+        let mut last_pid_check = Instant::now();
+
         while !stop_flag.load(Ordering::Relaxed) {
+            if attached_pid.is_some()
+                && !os_unsupported
+                && last_pid_check.elapsed() >= Duration::from_secs(2)
+            {
+                last_pid_check = Instant::now();
+                if let AudioSourceKind::ProcessLoopback { exe_name, .. } = source {
+                    let current_pid = find_root_pid_by_exe(exe_name);
+                    if current_pid != attached_pid {
+                        info!(
+                            track = track_name,
+                            exe = %exe_name,
+                            old_pid = ?attached_pid,
+                            new_pid = ?current_pid,
+                            "Target process PID changed or exited; re-attaching Process Loopback"
+                        );
+                        break;
+                    }
+                }
+            }
+
             let packet_len = match unsafe { capture_client.GetNextPacketSize() } {
                 Ok(n) => n,
                 Err(err) => {
@@ -309,10 +340,7 @@ fn run_track_supervisor(
             let raw_bytes = if is_silent || num_frames == 0 {
                 &[][..]
             } else {
-                let bytes_per_sample = match pcm_fmt.sample_format {
-                    SampleFormat::Int16 => 2usize,
-                    SampleFormat::Float32 | SampleFormat::Int32 => 4usize,
-                };
+                let bytes_per_sample = pcm_fmt.sample_format.bytes_per_sample();
                 let byte_len = (num_frames as usize) * usize::from(pcm_fmt.channels) * bytes_per_sample;
                 unsafe { std::slice::from_raw_parts(data_ptr, byte_len) }
             };
@@ -322,14 +350,12 @@ fn run_track_supervisor(
 
             if (track_id == TRACK_COMMS || track_id == TRACK_MIC) && !converted.is_empty() {
                 if let Some(hype) = hype_ctx {
-                    let pcm_out: Vec<f32> = converted
-                        .iter()
-                        .map(|&s| f32::from(s) / 32768.0)
-                        .collect();
+                    hype_f32_buf.clear();
+                    hype_f32_buf.extend(converted.iter().map(|&s| f32::from(s) / 32768.0));
                     let now_ms = clock_start.elapsed().as_millis() as u64;
                     let trigger = {
                         let mut det = hype.detector.lock().expect("hype detector lock poisoned");
-                        det.feed_pcm_stereo_f32(track_id, &pcm_out, TARGET_SAMPLE_RATE, now_ms)
+                        det.feed_pcm_stereo_f32(track_id, &hype_f32_buf, TARGET_SAMPLE_RATE, now_ms)
                     };
                     if let Some(tr) = trigger {
                         let _ = hype.tx.try_send(GameEvent::new(
@@ -344,24 +370,61 @@ fn run_track_supervisor(
 
             pcm_accum.extend_from_slice(&converted);
             while pcm_accum.len() >= AAC_CHUNK_I16_LEN {
-                let chunk: Vec<i16> = pcm_accum.drain(..AAC_CHUNK_I16_LEN).collect();
-                let pts_us = clock_start.elapsed().as_micros() as u64;
-                if let Err(err) =
-                    unsafe { encoder.encode_chunk(track_id, &chunk, pts_us, ring_buffer) }
-                {
+                let mut pts_us = stream_start_us.saturating_add(
+                    (stream_samples_emitted * 1_000_000) / u64::from(TARGET_SAMPLE_RATE),
+                );
+                let wall_us = clock_start.elapsed().as_micros() as u64;
+                if pts_us.abs_diff(wall_us) > 100_000 {
+                    let min_next =
+                        last_emitted_pts_us.map_or(0, |p| p.saturating_add(AAC_FRAME_DURATION_US));
+                    stream_start_us = wall_us.max(min_next);
+                    stream_samples_emitted = 0;
+                    pts_us = stream_start_us;
+                } else if let Some(last) = last_emitted_pts_us {
+                    if pts_us <= last {
+                        pts_us = last.saturating_add(AAC_FRAME_DURATION_US);
+                    }
+                }
+
+                if let Err(err) = unsafe {
+                    encoder.encode_chunk(
+                        track_id,
+                        &pcm_accum[..AAC_CHUNK_I16_LEN],
+                        pts_us,
+                        ring_buffer,
+                    )
+                } {
                     debug!(track = track_name, ?err, "AAC encode chunk error");
                 }
+                pcm_accum.drain(..AAC_CHUNK_I16_LEN);
+                last_emitted_pts_us = Some(pts_us);
+                stream_samples_emitted =
+                    stream_samples_emitted.saturating_add(AAC_FRAME_SAMPLES as u64);
             }
         }
 
         unsafe {
             let _ = audio_client.Stop();
+            encoder.flush();
         }
+        pcm_accum.clear();
     }
 
+    let fallback_pts_us = last_emitted_pts_us.map_or_else(
+        || clock_start.elapsed().as_micros() as u64,
+        |p| p.saturating_add(AAC_FRAME_DURATION_US),
+    );
     unsafe {
-        encoder.shutdown();
+        encoder.shutdown(track_id, fallback_pts_us, ring_buffer);
     }
+}
+
+fn is_unsupported_os_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<windows::core::Error>()
+            .is_some_and(|we| we.code() == E_NOTIMPL || we.code() == ERROR_NOT_SUPPORTED_HR)
+    })
 }
 
 fn sleep_interruptible(total: Duration, stop_flag: &AtomicBool) {
@@ -497,7 +560,10 @@ unsafe fn open_process_loopback(pid: u32) -> Result<(IAudioClient, IAudioCapture
 
     let audio_client = match guard.take() {
         Some(Ok(c)) => c,
-        Some(Err(hr)) => bail!("Process Loopback activation returned HRESULT {:?}", hr),
+        Some(Err(hr)) => {
+            return Err(anyhow::Error::new(windows::core::Error::from(hr))
+                .context(format!("Process Loopback activation returned HRESULT {hr:?}")));
+        }
         None => bail!("Process Loopback activation timed out"),
     };
 
@@ -547,15 +613,21 @@ unsafe fn open_microphone(
     preferred_name: Option<&str>,
 ) -> Result<(IAudioClient, IAudioCaptureClient, PcmInputFormat)> {
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let device = if let Some(wanted) = preferred_name {
-        find_capture_device_by_name(&enumerator, wanted)?
-            .unwrap_or(enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications)?)
-    } else {
-        enumerator
-            .GetDefaultAudioEndpoint(eCapture, eCommunications)
-            .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))?
+    let device = match preferred_name {
+        Some(wanted) => match find_capture_device_by_name(&enumerator, wanted)? {
+            Some(dev) => dev,
+            None => default_capture_device(&enumerator)?,
+        },
+        None => default_capture_device(&enumerator)?,
     };
     init_standard_wasapi(&device, 0)
+}
+
+unsafe fn default_capture_device(enumerator: &IMMDeviceEnumerator) -> Result<IMMDevice> {
+    enumerator
+        .GetDefaultAudioEndpoint(eCapture, eCommunications)
+        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+        .map_err(Into::into)
 }
 
 unsafe fn init_standard_wasapi(
@@ -590,18 +662,22 @@ unsafe fn parse_wave_format(wfx_ptr: *const WAVEFORMATEX) -> PcmInputFormat {
     let sample_format = if tag == WAVE_FORMAT_IEEE_FLOAT {
         SampleFormat::Float32
     } else if tag == WAVE_FORMAT_PCM {
-        if wfx.wBitsPerSample == 16 {
-            SampleFormat::Int16
-        } else {
-            SampleFormat::Int32
+        match wfx.wBitsPerSample {
+            16 => SampleFormat::Int16,
+            24 => SampleFormat::Int24,
+            _ => SampleFormat::Int32,
         }
     } else if tag == WAVE_FORMAT_EXTENSIBLE {
         let ext = *(wfx_ptr as *const WAVEFORMATEXTENSIBLE);
         let sub: GUID = ext.SubFormat;
         if sub == SUBTYPE_IEEE_FLOAT {
             SampleFormat::Float32
-        } else if sub == SUBTYPE_PCM && wfx.wBitsPerSample == 16 {
-            SampleFormat::Int16
+        } else if sub == SUBTYPE_PCM {
+            match wfx.wBitsPerSample {
+                16 => SampleFormat::Int16,
+                24 => SampleFormat::Int24,
+                _ => SampleFormat::Int32,
+            }
         } else {
             SampleFormat::Int32
         }
@@ -780,7 +856,15 @@ impl MfAacEncoder {
         sample.SetSampleDuration(213_333)?; // 1024 / 48000s in 100ns units
 
         self.mft.ProcessInput(0, &sample, 0)?;
+        self.drain_outputs(track_id, pts_us, ring_buffer)
+    }
 
+    unsafe fn drain_outputs(
+        &self,
+        track_id: u8,
+        fallback_pts_us: u64,
+        ring_buffer: &Arc<Mutex<RamRingBuffer>>,
+    ) -> Result<()> {
         loop {
             let prealloc = if self.mft_provides_samples {
                 None
@@ -809,7 +893,7 @@ impl MfAacEncoder {
                         let out_pts_us = out_sample
                             .GetSampleTime()
                             .map(|t| (t.max(0) / 10) as u64)
-                            .unwrap_or(pts_us);
+                            .unwrap_or(fallback_pts_us);
                         let contig = out_sample.ConvertToContiguousBuffer()?;
                         let mut optr: *mut u8 = std::ptr::null_mut();
                         let mut olen: u32 = 0;
@@ -839,7 +923,18 @@ impl MfAacEncoder {
         Ok(())
     }
 
-    unsafe fn shutdown(&self) {
+    unsafe fn flush(&self) {
+        let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+
+    unsafe fn shutdown(
+        &self,
+        track_id: u8,
+        fallback_pts_us: u64,
+        ring_buffer: &Arc<Mutex<RamRingBuffer>>,
+    ) {
         let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+        let _ = self.drain_outputs(track_id, fallback_pts_us, ring_buffer);
     }
 }

@@ -25,6 +25,39 @@ pub fn format_run_command(daemon_path: &Path) -> String {
     format!("\"{}\"", daemon_path.display())
 }
 
+/// Checks whether the Windows per-user Run registry entry for ClutchBox is currently enabled.
+#[cfg(windows)]
+pub fn is_windows_autostart_enabled() -> Option<bool> {
+    use std::io::ErrorKind;
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let run_key = match hkcu.open_subkey(RUN_KEY_PATH) {
+        Ok(key) => key,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Some(false),
+        Err(err) => {
+            tracing::warn!(?err, "Failed to open HKCU Run key while checking autostart");
+            return None;
+        }
+    };
+
+    match run_key.get_value::<String, _>(VALUE_NAME) {
+        Ok(val) => Some(!val.trim().is_empty()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Some(false),
+        Err(err) => {
+            tracing::warn!(?err, "Failed to read ClutchBox Windows startup registry value");
+            None
+        }
+    }
+}
+
+/// Returns `None` on non-Windows platforms.
+#[cfg(not(windows))]
+pub fn is_windows_autostart_enabled() -> Option<bool> {
+    None
+}
+
 /// Synchronizes the Windows per-user Run registry entry with `enabled`.
 #[cfg(windows)]
 pub fn sync_windows_autostart(enabled: bool) -> Result<()> {
@@ -41,11 +74,20 @@ pub fn sync_windows_autostart(enabled: bool) -> Result<()> {
     if enabled {
         let daemon_path = resolve_daemon_exe_path()
             .or_else(|| {
-                std::env::var_os("LOCALAPPDATA").map(|base| {
-                    PathBuf::from(base)
+                std::env::var_os("LOCALAPPDATA").and_then(|base| {
+                    let candidate = PathBuf::from(base)
                         .join("Programs")
                         .join("ClutchBox")
-                        .join("clutchbox-daemon.exe")
+                        .join("clutchbox-daemon.exe");
+                    if candidate.is_file() {
+                        Some(candidate)
+                    } else {
+                        tracing::warn!(
+                            path = %candidate.display(),
+                            "Fallback clutchbox-daemon.exe path does not exist; skipping Run entry"
+                        );
+                        None
+                    }
                 })
             })
             .context("could not resolve clutchbox-daemon.exe path for Windows startup")?;
@@ -92,6 +134,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn sync_windows_autostart_is_noop_on_non_windows() {
+        assert_eq!(is_windows_autostart_enabled(), None);
         assert!(sync_windows_autostart(true).is_ok());
         assert!(sync_windows_autostart(false).is_ok());
     }

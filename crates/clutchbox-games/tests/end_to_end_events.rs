@@ -94,8 +94,12 @@ async fn cs2_gsi_http_to_chainer_to_ring_buffer_snapshot() {
     assert!(got_kinds.contains(&EventKind::Cs2Headshot));
     assert!(got_kinds.contains(&EventKind::Cs2DoubleKill));
 
-    // Advance past post-roll and verify single chained clip
-    let now_ms = clock_start.elapsed().as_millis() as u64 + 2_000;
+    // Still within post_roll (1s) + chain_window (5s): must stay open for follow-ups.
+    let still_open_ms = clock_start.elapsed().as_millis() as u64 + 2_000;
+    assert!(chainer.tick(still_open_ms).is_none());
+
+    // Advance past post-roll + chain_window and verify single chained clip.
+    let now_ms = clock_start.elapsed().as_millis() as u64 + 7_000;
     let clip = chainer.tick(now_ms).expect("chained clip should finalize");
     assert_eq!(clip.primary_tag, "2k");
     assert_eq!(clip.map_name.as_deref(), Some("Inferno"));

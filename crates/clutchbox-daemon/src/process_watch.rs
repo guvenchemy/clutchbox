@@ -1,8 +1,18 @@
 use clutchbox_core::events::GameKind;
 
 /// Checks whether a supported game (`cs2.exe` or `League of Legends.exe`) is currently running.
-#[cfg(windows)]
+#[allow(dead_code)]
 pub fn detect_running_game() -> Option<GameKind> {
+    detect_running_game_filtered(true, true)
+}
+
+/// Checks whether an enabled supported game (`cs2.exe` / `League of Legends.exe`) is currently running.
+#[cfg(windows)]
+pub fn detect_running_game_filtered(cs2_enabled: bool, lol_enabled: bool) -> Option<GameKind> {
+    if !cs2_enabled && !lol_enabled {
+        return None;
+    }
+
     use std::mem::size_of;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -26,11 +36,11 @@ pub fn detect_running_game() -> Option<GameKind> {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                if exe.eq_ignore_ascii_case("cs2.exe") {
+                if cs2_enabled && exe.eq_ignore_ascii_case("cs2.exe") {
                     found = Some(GameKind::Cs2);
                     break;
                 }
-                if exe.eq_ignore_ascii_case("League of Legends.exe") {
+                if lol_enabled && exe.eq_ignore_ascii_case("League of Legends.exe") {
                     found = Some(GameKind::Lol);
                     break;
                 }
@@ -45,6 +55,6 @@ pub fn detect_running_game() -> Option<GameKind> {
 }
 
 #[cfg(not(windows))]
-pub fn detect_running_game() -> Option<GameKind> {
+pub fn detect_running_game_filtered(_cs2_enabled: bool, _lol_enabled: bool) -> Option<GameKind> {
     None
 }

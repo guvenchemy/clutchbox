@@ -26,7 +26,12 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME.StartsWith("v")) {
             $ver = $env:GITHUB_REF_NAME.Substring(1)
           } else {
-            $ver = "0.1.0"
+            $cargoToml = Get-Content -Raw Cargo.toml
+            if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $ver = $Matches[1]
+            } else {
+              $ver = "0.2.1"
+            }
           }
           echo "app_version=$ver" >> $env:GITHUB_OUTPUT
 

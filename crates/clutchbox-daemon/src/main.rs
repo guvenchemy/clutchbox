@@ -7,7 +7,7 @@ use anyhow::Result;
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
 use clutchbox_capture::audio::{start_audio_capture, AudioCaptureHandle};
-use clutchbox_capture::hotkey::{play_clip_chime, spawn_global_hotkey};
+use clutchbox_capture::hotkey::{play_clip_chime, spawn_global_hotkey, HotkeyHandle};
 use clutchbox_capture::mp4_muxer::write_h264_mp4_and_sidecar;
 use clutchbox_capture::{start_capture_session, CaptureHandle, CaptureOptions};
 use clutchbox_core::chainer::{CompletedClipRequest, EventChainer};
@@ -18,6 +18,7 @@ use clutchbox_core::ring_buffer::RamRingBuffer;
 use clutchbox_core::steam_gsi;
 use clutchbox_games::{cs2_gsi, lol_live};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
@@ -41,7 +42,7 @@ impl From<CliScaling> for ScalingMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliGame {
     Cs2,
     Lol,
@@ -163,6 +164,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let _single_instance = if !cli.listen_events {
+        match acquire_single_instance_guard() {
+            SingleInstanceResult::Acquired(guard) => guard,
+            SingleInstanceResult::AlreadyRunning => {
+                warn!("Another ClutchBox daemon instance is already running; exiting");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     info!(
         config_path = %cfg_path.display(),
         log_file = %log_path.display(),
@@ -181,11 +194,16 @@ async fn main() -> Result<()> {
     let (hk_tx, mut hk_rx) = mpsc::channel::<()>(16);
     let (tray_tx, mut tray_rx) = mpsc::channel::<TrayAction>(16);
 
-    if let Err(err) = spawn_global_hotkey(&config.clipping.manual_hotkey, hk_tx) {
-        warn!(?err, hotkey = %config.clipping.manual_hotkey, "Global hotkey disabled");
-    }
+    let mut hotkey_handle: Option<HotkeyHandle> =
+        match spawn_global_hotkey(&config.clipping.manual_hotkey, hk_tx.clone()) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                warn!(?err, hotkey = %config.clipping.manual_hotkey, "Global hotkey disabled");
+                None
+            }
+        };
 
-    let tray_handle = if !cli.no_tray && !cli.listen_events {
+    let mut tray_handle = if !cli.no_tray && !cli.listen_events {
         Some(spawn_system_tray(
             TrayInit {
                 manual_hotkey: config.clipping.manual_hotkey.clone(),
@@ -210,11 +228,17 @@ async fn main() -> Result<()> {
         });
     }
 
+    let lol_active = Arc::new(AtomicBool::new(
+        config.lol.enabled && (cli.listen_events || cli.force_game == Some(CliGame::Lol)),
+    ));
     if config.lol.enabled {
         let lol_tx = ev_tx.clone();
         let poll_ms = config.lol.poll_interval_ms;
+        let lol_flag = Arc::clone(&lol_active);
         tokio::spawn(async move {
-            if let Err(err) = lol_live::run_lol_live_poller(poll_ms, lol_tx, clock_start).await {
+            if let Err(err) =
+                lol_live::run_lol_live_poller_gated(poll_ms, lol_tx, clock_start, lol_flag).await
+            {
                 error!(?err, "LoL Live Client poller exited with error");
             }
         });
@@ -310,7 +334,14 @@ async fn main() -> Result<()> {
                 }
             }
             _ = proc_tick.tick(), if !cli.listen_events && cli.force_game.is_none() => {
-                let detected = process_watch::detect_running_game();
+                let detected = process_watch::detect_running_game_filtered(
+                    config.cs2.enabled,
+                    config.lol.enabled,
+                );
+                lol_active.store(
+                    config.lol.enabled && detected == Some(GameKind::Lol),
+                    Ordering::Relaxed,
+                );
                 let current_game = active_session.as_ref().map(|s| s.game);
                 if detected != current_game {
                     if let Some(session) = active_session.take() {
@@ -318,8 +349,9 @@ async fn main() -> Result<()> {
                         if let Some(completed) = chainer.flush(now_ms) {
                             handle_completed_clip(&completed, &config, &ring_buffer, Some(&session), latest_game_ctx.as_ref());
                         }
-                        session.stop();
+                        let _ = tokio::task::spawn_blocking(move || session.stop()).await;
                         ring_buffer.lock().expect("ring lock").clear();
+                        while ev_rx.try_recv().is_ok() {}
                         latest_game_ctx = None;
                         info!("Game exited: video+audio capture stopped and RAM ring buffer released");
                     }
@@ -332,19 +364,40 @@ async fn main() -> Result<()> {
             _ = cfg_tick.tick() => {
                 let current_mtime = read_file_mtime(&cfg_path);
                 if current_mtime.is_some() && current_mtime != last_cfg_mtime {
-                    last_cfg_mtime = current_mtime;
                     match AppConfig::load_or_create(&cfg_path) {
                         Ok(new_cfg) => {
+                            last_cfg_mtime = current_mtime;
                             let capture_changed = capture_settings_changed(&config, &new_cfg);
                             let buffer_changed = buffer_budget_changed(&config, &new_cfg);
-                            if config.clipping.manual_hotkey != new_cfg.clipping.manual_hotkey
-                                || config.cs2.gsi_port != new_cfg.cs2.gsi_port
-                            {
+                            if config.clipping.manual_hotkey != new_cfg.clipping.manual_hotkey {
+                                if let Some(old_hk) = hotkey_handle.take() {
+                                    old_hk.stop();
+                                }
+                                match spawn_global_hotkey(&new_cfg.clipping.manual_hotkey, hk_tx.clone()) {
+                                    Ok(handle) => {
+                                        hotkey_handle = Some(handle);
+                                        info!(
+                                            hotkey = %new_cfg.clipping.manual_hotkey,
+                                            "Hot-reloaded global manual replay hotkey"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            ?err,
+                                            hotkey = %new_cfg.clipping.manual_hotkey,
+                                            "Failed to hot-reload global hotkey; manual hotkey disabled"
+                                        );
+                                    }
+                                }
+                            }
+                            if config.cs2.gsi_port != new_cfg.cs2.gsi_port {
                                 info!(
-                                    hotkey_changed = (config.clipping.manual_hotkey != new_cfg.clipping.manual_hotkey),
-                                    gsi_port_changed = (config.cs2.gsi_port != new_cfg.cs2.gsi_port),
-                                    "Hotkey or CS2 GSI port changed in config.toml; takes effect on next daemon restart"
+                                    gsi_port = new_cfg.cs2.gsi_port,
+                                    "CS2 GSI port changed in config.toml; takes effect on next daemon restart"
                                 );
+                            }
+                            if !new_cfg.lol.enabled {
+                                lol_active.store(false, Ordering::Relaxed);
                             }
                             if capture_changed || buffer_changed {
                                 if let Some(session) = active_session.take() {
@@ -353,7 +406,7 @@ async fn main() -> Result<()> {
                                         handle_completed_clip(&completed, &config, &ring_buffer, Some(&session), latest_game_ctx.as_ref());
                                     }
                                     let game = session.game;
-                                    session.stop();
+                                    let _ = tokio::task::spawn_blocking(move || session.stop()).await;
                                     config = new_cfg;
                                     *ring_buffer.lock().expect("ring lock") = RamRingBuffer::new(
                                         config.clipping.required_buffer_secs(),
@@ -395,7 +448,13 @@ async fn main() -> Result<()> {
         handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
     }
     if let Some(session) = active_session.take() {
-        session.stop();
+        let _ = tokio::task::spawn_blocking(move || session.stop()).await;
+    }
+    if let Some(hk) = hotkey_handle.take() {
+        hk.stop();
+    }
+    if let Some(mut tray) = tray_handle.take() {
+        tray.shutdown();
     }
     ring_buffer.lock().expect("ring lock").clear();
     info!("ClutchBox daemon shut down cleanly");
@@ -543,15 +602,21 @@ fn handle_completed_clip(
                 .active_tracks
                 .iter()
                 .filter(|t| snapshot.audio_tracks.contains_key(&t.track_index))
-                .cloned()
+                .map(|t| {
+                    let mut meta = t.clone();
+                    meta.stream_index = None;
+                    meta
+                })
                 .collect()
         })
         .unwrap_or_default();
 
+    let actual_start_ms = snapshot.actual_start_us / 1000;
     let actual_duration_ms = snapshot
         .actual_end_us
         .saturating_sub(snapshot.actual_start_us)
         / 1000;
+    let markers = shift_markers_to_actual_start(clip, actual_start_ms);
 
     let metadata = ClipMetadata {
         version: 1,
@@ -564,7 +629,7 @@ fn handle_completed_clip(
         fps,
         codec,
         audio_tracks,
-        markers: clip.markers.clone(),
+        markers,
         title: None,
         favorite: false,
         map_name: clip
@@ -589,11 +654,8 @@ fn handle_completed_clip(
             .or_else(|| fallback_ctx.and_then(|c| c.match_info.clone())),
     };
 
-    let out_path = config
-        .general
-        .clips_dir
-        .join(clip.game.folder_name())
-        .join(clip.suggested_filename());
+    let game_dir = config.general.clips_dir.join(clip.game.folder_name());
+    let out_path = unique_clip_path(&game_dir, &clip.suggested_filename());
     let audio_bps = config.audio.track_bitrate_kbps.saturating_mul(1000);
     let play_chime = config.general.play_sound_on_clip;
 
@@ -686,6 +748,10 @@ async fn run_record_test(config: &AppConfig, secs: u64, scaling: ScalingMode) ->
             let present_tracks = active_tracks
                 .into_iter()
                 .filter(|t| snapshot.audio_tracks.contains_key(&t.track_index))
+                .map(|mut t| {
+                    t.stream_index = None;
+                    t
+                })
                 .collect();
             let meta = ClipMetadata {
                 version: 1,
@@ -732,6 +798,98 @@ async fn run_record_test(config: &AppConfig, secs: u64, scaling: ScalingMode) ->
 
 fn read_file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn shift_markers_to_actual_start(
+    clip: &CompletedClipRequest,
+    actual_start_ms: u64,
+) -> Vec<ClipMarker> {
+    clip.markers
+        .iter()
+        .cloned()
+        .map(|mut m| {
+            let event_ms = clip.start_ms.saturating_add(m.offset_ms);
+            m.offset_ms = event_ms.saturating_sub(actual_start_ms);
+            m
+        })
+        .collect()
+}
+
+fn unique_clip_path(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() && !candidate.with_extension("json").exists() {
+        return candidate;
+    }
+    let path = Path::new(filename);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip");
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4");
+    for n in 2..10_000u32 {
+        let next = dir.join(format!("{stem}_{n}.{ext}"));
+        if !next.exists() && !next.with_extension("json").exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}_{}.{ext}", Utc::now().timestamp_millis()))
+}
+
+#[cfg(windows)]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct SingleInstanceGuard;
+
+enum SingleInstanceResult {
+    Acquired(#[cfg_attr(not(windows), allow(dead_code))] Option<SingleInstanceGuard>),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    AlreadyRunning,
+}
+
+fn acquire_single_instance_guard() -> SingleInstanceResult {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+
+        let wide: Vec<u16> = "Local\\ClutchBoxDaemonSingleInstance\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            match CreateMutexW(None, false, PCWSTR::from_raw(wide.as_ptr())) {
+                Ok(handle) => {
+                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                        let _ = CloseHandle(handle);
+                        SingleInstanceResult::AlreadyRunning
+                    } else {
+                        SingleInstanceResult::Acquired(Some(SingleInstanceGuard(handle)))
+                    }
+                }
+                Err(err) => {
+                    warn!(?err, "Failed to create single-instance mutex; continuing anyway");
+                    SingleInstanceResult::Acquired(None)
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        SingleInstanceResult::Acquired(Some(SingleInstanceGuard))
+    }
 }
 
 fn calc_max_bytes(config: &AppConfig) -> usize {
@@ -833,5 +991,63 @@ mod tests {
         let mut event_only_changed = base.clone();
         event_only_changed.cs2.events.kill = !base.cs2.events.kill;
         assert!(!buffer_budget_changed(&base, &event_only_changed));
+    }
+
+    #[test]
+    fn unique_clip_path_avoids_mp4_and_json_collisions() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "clutchbox_unique_clip_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let name = "CS2_2026-12-09_17-19-24_headshot.mp4";
+        let p1 = unique_clip_path(&dir, name);
+        assert_eq!(p1, dir.join(name));
+        std::fs::write(&p1, b"mp4").expect("write p1");
+
+        let p2 = unique_clip_path(&dir, name);
+        assert_eq!(p2, dir.join("CS2_2026-12-09_17-19-24_headshot_2.mp4"));
+        // Even if only the sidecar .json exists, it must advance to _3.
+        std::fs::write(p2.with_extension("json"), b"{}").expect("write p2 json");
+
+        let p3 = unique_clip_path(&dir, name);
+        assert_eq!(p3, dir.join("CS2_2026-12-09_17-19-24_headshot_3.mp4"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shift_markers_to_actual_start_aligns_offsets() {
+        let clip = CompletedClipRequest {
+            game: GameKind::Cs2,
+            start_ms: 10_000,
+            end_ms: 25_000,
+            created_at: Utc::now(),
+            primary_tag: "headshot".into(),
+            markers: vec![ClipMarker {
+                offset_ms: 10_000, // event occurred at 20_000ms
+                kind: EventKind::Cs2Headshot,
+                label: "Headshot".into(),
+                detail: None,
+            }],
+            map_name: None,
+            champion: None,
+            weapons: Vec::new(),
+            match_info: None,
+        };
+
+        // Keyframe aligned 600ms earlier (9_400ms) -> marker moves to 10_600ms
+        let shifted_earlier = shift_markers_to_actual_start(&clip, 9_400);
+        assert_eq!(shifted_earlier[0].offset_ms, 10_600);
+
+        // Ring buffer trimmed 1_200ms later (11_200ms) -> marker moves to 8_800ms
+        let shifted_later = shift_markers_to_actual_start(&clip, 11_200);
+        assert_eq!(shifted_later[0].offset_ms, 8_800);
     }
 }

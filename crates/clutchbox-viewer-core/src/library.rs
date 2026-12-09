@@ -229,19 +229,36 @@ fn default_primary_tag(subfolder: Option<&str>) -> String {
     }
 }
 
-fn infer_game_kind(subfolder: Option<&str>) -> GameKind {
-    if subfolder.is_some_and(|f| f.eq_ignore_ascii_case("lol")) {
-        GameKind::Lol
-    } else {
-        GameKind::Cs2
+fn infer_game_kind(mp4_path: &Path, subfolder: Option<&str>) -> Option<GameKind> {
+    if let Some(folder) = subfolder {
+        if folder.eq_ignore_ascii_case("cs2") {
+            return Some(GameKind::Cs2);
+        }
+        if folder.eq_ignore_ascii_case("lol") {
+            return Some(GameKind::Lol);
+        }
     }
+
+    let stem = mp4_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if stem == "cs2" || stem.starts_with("cs2_") || stem.starts_with("cs2-") {
+        return Some(GameKind::Cs2);
+    }
+    if stem == "lol" || stem.starts_with("lol_") || stem.starts_with("lol-") {
+        return Some(GameKind::Lol);
+    }
+
+    None
 }
 
 fn synthesize_clip_metadata(mp4_path: &Path, subfolder: Option<&str>) -> ClipMetadata {
     let file_meta = fs::metadata(mp4_path).ok();
     ClipMetadata {
         version: 1,
-        game: infer_game_kind(subfolder),
+        game: infer_game_kind(mp4_path, subfolder).unwrap_or(GameKind::Cs2),
         primary_tag: default_primary_tag(subfolder),
         created_at: file_created_at(file_meta.as_ref()),
         duration_ms: 0,
@@ -488,6 +505,7 @@ mod tests {
             codec: "h264".to_string(),
             audio_tracks: vec![AudioTrackMeta {
                 track_index: 0,
+                stream_index: None,
                 name: "Game".to_string(),
                 source: "cs2.exe".to_string(),
             }],
@@ -746,6 +764,34 @@ mod tests {
                 clips: 1,
                 bytes: 400,
             })
+        );
+    }
+
+    #[test]
+    fn infers_game_kind_only_from_known_folder_or_filename_prefix() {
+        assert_eq!(
+            infer_game_kind(Path::new("/clips/CS2/ace.mp4"), Some("CS2")),
+            Some(GameKind::Cs2)
+        );
+        assert_eq!(
+            infer_game_kind(Path::new("/clips/LoL/penta.mp4"), Some("LoL")),
+            Some(GameKind::Lol)
+        );
+        assert_eq!(
+            infer_game_kind(Path::new("/clips/Exports/lol_penta_trim.mp4"), Some("Exports")),
+            Some(GameKind::Lol)
+        );
+        assert_eq!(
+            infer_game_kind(Path::new("/clips/cs2_clutch.mp4"), None),
+            Some(GameKind::Cs2)
+        );
+        assert_eq!(
+            infer_game_kind(Path::new("/clips/Exports/trimmed.mp4"), Some("Exports")),
+            None
+        );
+        assert_eq!(
+            infer_game_kind(Path::new("/clips/lollipop.mp4"), None),
+            None
         );
     }
 }

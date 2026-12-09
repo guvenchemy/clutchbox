@@ -86,6 +86,7 @@ const state = {
   trimStart: 0,
   trimEnd: 0,
   trimPreviewLoop: false,
+  playbackRate: 1,
   isExporting: false,
   clipLoadSeq: 0,
 
@@ -739,17 +740,30 @@ function teardownAudioMixer() {
 }
 
 function localizedTrackTitle(trackIndex, rawName) {
-  if (trackIndex === 0 || /^game$/i.test(rawName)) return "Oyun";
-  if (trackIndex === 1 || /^comms$/i.test(rawName)) return "Discord / İletişim";
-  if (trackIndex === 2 || /^mic(rophone)?$/i.test(rawName)) return "Mikrofon";
+  const name = String(rawName || "");
+  if (/game/i.test(name)) return "Oyun";
+  if (/discord|comms/i.test(name)) return "Discord / İletişim";
+  if (/mic/i.test(name)) return "Mikrofon";
+  if (trackIndex === 0) return "Oyun";
+  if (trackIndex === 1) return "Discord / İletişim";
+  if (trackIndex === 2) return "Mikrofon";
   return rawName || `Kanal ${trackIndex + 1}`;
 }
 
 function syncAudioTracksTime(targetTime) {
+  if (!Number.isFinite(targetTime)) return;
   for (const t of state.mixerTracks) {
-    if (Number.isFinite(targetTime) && Math.abs(t.audioEl.currentTime - targetTime) > 0.04) {
+    const dur = t.audioEl.duration;
+    if (Number.isFinite(dur) && targetTime >= dur - 0.05) {
+      if (!t.audioEl.paused) {
+        t.audioEl.pause();
+      }
+      continue;
+    }
+    const clamped = Number.isFinite(dur) && dur > 0 ? Math.min(targetTime, Math.max(0, dur - 0.01)) : targetTime;
+    if (Math.abs(t.audioEl.currentTime - clamped) > 0.04) {
       try {
-        t.audioEl.currentTime = targetTime;
+        t.audioEl.currentTime = clamped;
       } catch (_) {}
     }
   }
@@ -762,6 +776,13 @@ function syncAudioTracksPlay() {
   const rate = dom.player.playbackRate || 1;
   for (const t of state.mixerTracks) {
     t.audioEl.playbackRate = rate;
+    const dur = t.audioEl.duration;
+    if (Number.isFinite(dur) && target >= dur - 0.05) {
+      if (!t.audioEl.paused) {
+        t.audioEl.pause();
+      }
+      continue;
+    }
     if (Math.abs(t.audioEl.currentTime - target) > 0.08) {
       try {
         t.audioEl.currentTime = target;
@@ -865,13 +886,53 @@ async function setupAudioMixerForClip(clip, loadSeq) {
     if (Array.isArray(previewTracks) && previewTracks.length > 0) {
       dom.player.muted = true;
       const ctx = getOrCreateAudioContext();
+      let fallbackTriggered = false;
 
-      state.mixerTracks = previewTracks.map((t) => {
+      state.mixerTracks = previewTracks.map((t, idx) => {
         const audioEl = new Audio();
         audioEl.crossOrigin = "anonymous";
         audioEl.preload = "auto";
+        audioEl.playbackRate = state.playbackRate || dom.player.playbackRate || 1;
+
+        audioEl.addEventListener("loadedmetadata", () => {
+          if (loadSeq !== state.clipLoadSeq || fallbackTriggered) return;
+          const target = dom.player.currentTime || 0;
+          const dur = audioEl.duration;
+          if (Number.isFinite(dur) && dur > 0) {
+            if (target >= dur - 0.05) {
+              audioEl.pause();
+              return;
+            }
+            const clamped = Math.min(target, Math.max(0, dur - 0.01));
+            if (Math.abs(audioEl.currentTime - clamped) > 0.04) {
+              try {
+                audioEl.currentTime = clamped;
+              } catch (_) {}
+            }
+          }
+          if (!dom.player.paused) {
+            audioEl.play().catch(() => {});
+          }
+        });
+
+        audioEl.addEventListener("error", () => {
+          if (loadSeq !== state.clipLoadSeq || !audioEl.getAttribute("src") || fallbackTriggered) {
+            return;
+          }
+          fallbackTriggered = true;
+          teardownAudioMixer();
+          dom.player.muted = state.fallbackVideoMuted;
+          dom.player.volume = state.fallbackVideoVolumePct / 100;
+          renderMixerTracksUI();
+          showToast(
+            "Ses Önizleme Yedeği",
+            "Çok kanallı ses önizlemesi yüklenemedi, standart video sesi aktif.",
+            "info",
+            3500
+          );
+        });
+
         audioEl.src = buildPreviewAudioUrl(t.filename);
-        audioEl.playbackRate = dom.player.playbackRate || 1;
 
         let sourceNode = null;
         let gainNode = null;
@@ -890,6 +951,7 @@ async function setupAudioMixerForClip(clip, loadSeq) {
 
         return {
           track_index: t.track_index,
+          stream_index: t.stream_index ?? idx,
           name: t.name,
           filename: t.filename,
           audioEl,
@@ -1183,9 +1245,11 @@ async function selectClip(clipId) {
   renderClipMarkers(clip);
 
   // Load video source
-  dom.player.playbackRate = Number(dom.playbackRateSelect.value) || 1;
+  const desiredRate = Number(dom.playbackRateSelect.value) || state.playbackRate || 1;
+  state.playbackRate = desiredRate;
   dom.player.src = buildClipMediaUrl(clip.id);
   dom.player.load();
+  dom.player.playbackRate = desiredRate;
   updatePlaybackUI();
   updateTimelineVisuals();
 
@@ -1229,7 +1293,7 @@ function clearWorkspace() {
 const EXPORT_MODE_HINTS = {
   copy: "Anında kayıpsız stream copy uygulanır; özel ses miksajı varsa ses yeniden kodlanır.",
   hq: "Tam kare hassasiyetle yüksek kaliteli H.264 yeniden kodlama uygulanır.",
-  discord10: "Otomatik 2 geçişli sıkıştırma ile çıktı boyutu <10 MB olarak hedeflenir.",
+  discord10: "~9.4 MB hedefi, akıllı bitrate & gerekirse 720p ölçekleme ile çıktı boyutu <10 MB olarak hedeflenir.",
 };
 
 function updateExportModeHint() {
@@ -1249,8 +1313,9 @@ async function exportCurrentClip() {
   try {
     let tracksPayload = [];
     if (state.mixerTracks.length > 0) {
-      tracksPayload = state.mixerTracks.map((t) => ({
+      tracksPayload = state.mixerTracks.map((t, idx) => ({
         track_index: t.track_index,
+        stream_index: t.stream_index ?? idx,
         gain: Number((t.volumePct / 100).toFixed(3)),
         muted: Boolean(t.muted),
       }));
@@ -1258,7 +1323,8 @@ async function exportCurrentClip() {
       const metaTracks = clip.audio_tracks ?? getClipMeta(clip)?.audio_tracks;
       if (Array.isArray(metaTracks)) {
         tracksPayload = metaTracks.map((t, pos) => ({
-          track_index: pos,
+          track_index: t.track_index ?? pos,
+          stream_index: t.stream_index ?? pos,
           gain: 1.0,
           muted: false,
         }));
@@ -1466,7 +1532,8 @@ function setSettingsDirty(dirty) {
 
 function normalizeVideoCodec(codec) {
   const val = String(codec || "").trim().toLowerCase();
-  return val === "h264" ? "h264" : "auto";
+  if (val === "h264" || val === "hevc" || val === "av1") return val;
+  return "auto";
 }
 
 function populateSettingsForm(cfg) {
@@ -1514,7 +1581,14 @@ function populateSettingsForm(cfg) {
   dom.cfgAudioMicEnabled.checked = Boolean(cfg.audio?.mic_track_enabled);
   populateMicrophoneSelect();
   dom.cfgAudioMicDevice.value = cfg.audio?.mic_device_name ?? "";
-  dom.cfgAudioBitrate.value = String(cfg.audio?.track_bitrate_kbps ?? 192);
+  const audioBitrateStr = String(cfg.audio?.track_bitrate_kbps ?? 192);
+  if (!Array.from(dom.cfgAudioBitrate.options).some((opt) => opt.value === audioBitrateStr)) {
+    const customOpt = document.createElement("option");
+    customOpt.value = audioBitrateStr;
+    customOpt.textContent = `${audioBitrateStr} kbps (Özel)`;
+    dom.cfgAudioBitrate.appendChild(customOpt);
+  }
+  dom.cfgAudioBitrate.value = audioBitrateStr;
 
   const hype = cfg.audio?.hype_detector || {};
   dom.cfgHypeEnabled.checked = hype.enabled !== undefined ? Boolean(hype.enabled) : true;
@@ -1576,7 +1650,7 @@ function readConfigFromForm() {
     },
     video: {
       preset: dom.cfgVideoPreset.value,
-      codec: normalizeVideoCodec(dom.cfgVideoCodec.value),
+      codec: normalizeVideoCodec(dom.cfgVideoCodec.value || base.video?.codec),
       bitrate_mbps_override:
         parsedBitrate !== null && Number.isFinite(parsedBitrate) && parsedBitrate > 0
           ? parsedBitrate
@@ -1612,7 +1686,7 @@ function readConfigFromForm() {
     cs2: {
       enabled: Boolean(dom.cfgCs2Enabled.checked),
       scaling: dom.cfgCs2Scaling.value,
-      gsi_port: parseIntOr(dom.cfgCs2Port.value, 47321, 1024),
+      gsi_port: Math.min(65535, parseIntOr(dom.cfgCs2Port.value, 47321, 1024)),
       gsi_token: dom.cfgCs2Token.value.trim() || "clutchbox_local_token",
       events: cs2Events,
     },
@@ -1657,6 +1731,7 @@ async function loadSettings() {
 }
 
 async function saveSettings() {
+  const prevClipsDir = state.savedConfig?.general?.clips_dir ?? "";
   const config = readConfigFromForm();
   dom.btnSaveSettings.disabled = true;
   try {
@@ -1666,6 +1741,18 @@ async function saveSettings() {
     state.estimatedRamMib = res.estimated_ram_mib;
     populateSettingsForm(res.config);
     renderRamBadge(state.estimatedRamMib);
+
+    const newClipsDir = res.config?.general?.clips_dir ?? "";
+    if (newClipsDir !== prevClipsDir) {
+      await Promise.all([refreshClipsOnly(), refreshStorageSummary()]);
+      if (state.selectedClipId && !state.clips.some((c) => c.id === state.selectedClipId)) {
+        clearWorkspace();
+      }
+      if (!state.selectedClipId && state.clips.length > 0) {
+        await selectClip(state.clips[0].id);
+      }
+    }
+
     const savedPathNote = state.configPath ? `${state.configPath} · ` : "";
     showToast(
       "Ayarlar Kaydedildi",
@@ -1890,11 +1977,17 @@ function bindEvents() {
 
   dom.playbackRateSelect.addEventListener("change", () => {
     const rate = Number(dom.playbackRateSelect.value) || 1;
+    state.playbackRate = rate;
     dom.player.playbackRate = rate;
     syncAudioTracksRate(rate);
   });
 
   dom.player.addEventListener("loadedmetadata", () => {
+    const desiredRate = state.playbackRate || Number(dom.playbackRateSelect.value) || 1;
+    if (dom.player.playbackRate !== desiredRate) {
+      dom.player.playbackRate = desiredRate;
+    }
+    syncAudioTracksRate(desiredRate);
     if (Number.isFinite(dom.player.duration) && dom.player.duration > 0) {
       state.durationSecs = dom.player.duration;
       setTrimBounds(0, state.durationSecs);
@@ -1935,6 +2028,11 @@ function bindEvents() {
   });
 
   dom.player.addEventListener("ended", () => {
+    if (state.trimPreviewLoop && state.trimEnd > state.trimStart) {
+      seekTo(state.trimStart);
+      dom.player.play().catch(() => {});
+      return;
+    }
     updatePlaybackUI();
     syncAudioTracksPause();
   });
@@ -1952,6 +2050,12 @@ function bindEvents() {
     // Gentle drift guard for synchronized multi-track <audio> elements
     if (!dom.player.paused && state.mixerTracks.length > 0) {
       for (const t of state.mixerTracks) {
+        if (Number.isFinite(t.audioEl.duration) && cur >= t.audioEl.duration - 0.05) {
+          if (!t.audioEl.paused) {
+            t.audioEl.pause();
+          }
+          continue;
+        }
         if (Math.abs(t.audioEl.currentTime - cur) > 0.14) {
           try {
             t.audioEl.currentTime = cur;

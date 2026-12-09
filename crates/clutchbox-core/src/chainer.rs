@@ -33,6 +33,7 @@ struct ActiveWindow {
     game: GameKind,
     start_ms: u64,
     end_ms: u64,
+    close_at_ms: u64,
     max_end_ms: u64,
     created_at: DateTime<Utc>,
     events: Vec<GameEvent>,
@@ -143,6 +144,10 @@ impl EventChainer {
             if same_game && within_chain && within_max {
                 let desired_end = event.occurred_at_ms.saturating_add(post_ms);
                 active.end_ms = active.end_ms.max(desired_end).min(active.max_end_ms);
+                active.close_at_ms = active
+                    .end_ms
+                    .saturating_add(chain_ms)
+                    .min(active.max_end_ms);
                 active.events.push(event);
                 return None;
             } else {
@@ -156,11 +161,13 @@ impl EventChainer {
             .occurred_at_ms
             .saturating_add(post_ms)
             .min(max_end_ms);
+        let close_at_ms = end_ms.saturating_add(chain_ms).min(max_end_ms);
 
         self.active = Some(ActiveWindow {
             game: event.game,
             start_ms,
             end_ms,
+            close_at_ms,
             max_end_ms,
             created_at: event.wall_time,
             events: vec![event],
@@ -197,10 +204,10 @@ impl EventChainer {
         }
     }
 
-    /// Advances the clock and emits the active clip once its post-roll window completes.
+    /// Advances the clock and emits the active clip once its post-roll + chain window completes.
     pub fn tick(&mut self, now_ms: u64) -> Option<CompletedClipRequest> {
         if let Some(active) = &self.active {
-            if now_ms >= active.end_ms {
+            if now_ms >= active.close_at_ms {
                 return self.active.take().map(ActiveWindow::finalize);
             }
         }
@@ -259,11 +266,12 @@ mod tests {
             )
             .is_none());
 
-        // Before 36s -> still recording post-roll
-        assert!(chainer.tick(35_999).is_none());
+        // Before 44s (36s post-roll + 8s chain window) -> still open for chaining
+        assert!(chainer.tick(36_000).is_none());
+        assert!(chainer.tick(43_999).is_none());
 
-        // At 36s -> emits one merged clip!
-        let clip = chainer.tick(36_000).expect("clip emitted");
+        // At 44s -> emits one merged clip whose end_ms stays 36s (no trailing chain dead air)!
+        let clip = chainer.tick(44_000).expect("clip emitted");
         assert_eq!(clip.start_ms, 10_000);
         assert_eq!(clip.end_ms, 36_000);
         assert_eq!(clip.primary_tag, "3k");
@@ -318,5 +326,50 @@ mod tests {
         assert_eq!(clip.start_ms, 10_000);
         assert_eq!(clip.end_ms, 40_000);
         assert_eq!(clip.primary_tag, "quadra_kill");
+    }
+
+    #[test]
+    fn chains_followup_in_chain_window_while_ticking_every_250ms() {
+        let mut cfg = AppConfig::default();
+        cfg.clipping.pre_roll_secs = 10;
+        cfg.clipping.post_roll_secs = 5;
+        cfg.clipping.chain_window_secs = 8;
+        cfg.clipping.max_clip_secs = 60;
+
+        let mut chainer = EventChainer::new();
+
+        // Event 1 at 20s -> end_ms = 25s, close_at_ms = 33s
+        assert!(chainer
+            .on_event(
+                GameEvent::new(GameKind::Cs2, EventKind::Cs2Headshot, 20_000, None),
+                &cfg
+            )
+            .is_none());
+
+        // Simulate daemon ticking every 250ms from 20s through 30s (past end_ms = 25s, within chain_window)
+        for now_ms in (20_250..=30_000).step_by(250) {
+            assert!(
+                chainer.tick(now_ms).is_none(),
+                "clip prematurely finalized at {now_ms}ms inside chain window"
+            );
+        }
+
+        // Follow-up event arrives at 30.5s in (end_ms, end_ms + chain_ms] -> must chain!
+        assert!(chainer
+            .on_event(
+                GameEvent::new(GameKind::Cs2, EventKind::Cs2DoubleKill, 30_500, None),
+                &cfg
+            )
+            .is_none());
+
+        // New end_ms = 35.5s, close_at_ms = 43.5s
+        for now_ms in (30_750..43_500).step_by(250) {
+            assert!(chainer.tick(now_ms).is_none());
+        }
+        let clip = chainer.tick(43_500).expect("merged clip emitted after chain window");
+        assert_eq!(clip.start_ms, 10_000);
+        assert_eq!(clip.end_ms, 35_500);
+        assert_eq!(clip.markers.len(), 2);
+        assert_eq!(clip.primary_tag, "2k");
     }
 }

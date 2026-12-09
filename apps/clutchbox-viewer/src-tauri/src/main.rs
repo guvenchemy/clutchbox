@@ -5,8 +5,8 @@ mod media_server;
 use clutchbox_core::config::AppConfig;
 use clutchbox_viewer_core::{
     exporter::{
-        export_trimmed_clip, extract_preview_audio_tracks, PreviewAudioTrack, TrimExportRequest,
-        TrimExportResult,
+        cleanup_preview_cache_for_clip, export_trimmed_clip, extract_preview_audio_tracks,
+        PreviewAudioTrack, TrimExportRequest, TrimExportResult,
     },
     library::{
         self, compute_storage_summary, scan_clips, BulkDeleteResult, ClipEntry, StorageSummary,
@@ -16,6 +16,7 @@ use clutchbox_viewer_core::{
     },
 };
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{Arc, RwLock},
 };
@@ -59,10 +60,15 @@ async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipEntry>, String
 #[tauri::command]
 async fn delete_clip(clip_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let clips_dir = state.current_clips_dir();
-    tokio::task::spawn_blocking(move || library::delete_clip(&clips_dir, &clip_id))
-        .await
-        .map_err(|err| format!("Delete clip task failed: {err}"))?
-        .map_err(|err| err.to_string())
+    let cache_dir = state.cache_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        library::delete_clip(&clips_dir, &clip_id)?;
+        cleanup_preview_cache_for_clip(&cache_dir, &clip_id);
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|err| format!("Delete clip task failed: {err}"))?
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -97,9 +103,23 @@ async fn delete_clips_bulk(
     state: State<'_, AppState>,
 ) -> Result<BulkDeleteResult, String> {
     let clips_dir = state.current_clips_dir();
-    tokio::task::spawn_blocking(move || library::delete_clips_bulk(&clips_dir, &clip_ids))
-        .await
-        .map_err(|err| format!("Bulk delete clips task failed: {err}"))
+    let cache_dir = state.cache_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = library::delete_clips_bulk(&clips_dir, &clip_ids);
+        let failed_ids: HashSet<&str> = res
+            .failed
+            .iter()
+            .filter_map(|msg| msg.split(':').next())
+            .collect();
+        for id in &clip_ids {
+            if !failed_ids.contains(id.as_str()) {
+                cleanup_preview_cache_for_clip(&cache_dir, id);
+            }
+        }
+        res
+    })
+    .await
+    .map_err(|err| format!("Bulk delete clips task failed: {err}"))
 }
 
 #[tauri::command]
@@ -264,7 +284,6 @@ fn main() {
 
             info!(
                 config_path = %config_path.display(),
-                media_server_url = %media_server_url,
                 "ClutchBox Viewer initialized"
             );
 

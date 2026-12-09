@@ -27,10 +27,42 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 struct MediaServerState {
     clips_dir: Arc<RwLock<PathBuf>>,
     cache_dir: PathBuf,
+    auth_token: Arc<str>,
+}
+
+fn generate_launch_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut h1 = RandomState::new().build_hasher();
+    let mut h2 = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    h1.write_u128(nanos);
+    h1.write_u64(pid);
+    h2.write_u64(pid.rotate_left(17));
+    h2.write_u128(nanos ^ 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834);
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Binds a localhost-only HTTP streaming server on an ephemeral port (`127.0.0.1:0`),
-/// spawns it onto the active Tokio runtime, and returns its base URL (`http://127.0.0.1:{port}`).
+/// spawns it onto the active Tokio runtime, and returns its tokenized base URL
+/// (`http://127.0.0.1:{port}/m/{token}`).
 pub async fn start_media_server(
     clips_dir: Arc<RwLock<PathBuf>>,
     cache_dir: PathBuf,
@@ -39,18 +71,20 @@ pub async fn start_media_server(
         fs::create_dir_all(&cache_dir)?;
     }
 
+    let token = generate_launch_token();
     let state = MediaServerState {
         clips_dir,
         cache_dir,
+        auth_token: Arc::from(token.as_str()),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let base_url = format!("http://127.0.0.1:{port}");
+    let base_url = format!("http://127.0.0.1:{port}/m/{token}");
 
     let app = Router::new()
-        .route("/clip/{*clip_id}", get(serve_clip))
-        .route("/preview/{filename}", get(serve_preview))
+        .route("/m/{token}/clip/{*clip_id}", get(serve_clip))
+        .route("/m/{token}/preview/{filename}", get(serve_preview))
         .layer(middleware::from_fn(cors_middleware))
         .with_state(state);
 
@@ -60,27 +94,55 @@ pub async fn start_media_server(
         }
     });
 
-    info!(url = %base_url, "Local media streaming server listening");
+    info!(port, "Local media streaming server listening");
     Ok(base_url)
 }
 
+fn is_allowed_origin(origin: &str) -> bool {
+    if matches!(
+        origin,
+        "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "tauri://localhost"
+            | "http://localhost"
+            | "http://127.0.0.1"
+    ) {
+        return true;
+    }
+    if let Some(port) = origin
+        .strip_prefix("http://localhost:")
+        .or_else(|| origin.strip_prefix("http://127.0.0.1:"))
+    {
+        return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 async fn cors_middleware(request: Request, next: Next) -> Response {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
     if request.method() == Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
-        apply_cors_headers(resp.headers_mut());
+        apply_cors_headers(resp.headers_mut(), origin.as_deref());
         return resp;
     }
 
     let mut response = next.run(request).await;
-    apply_cors_headers(response.headers_mut());
+    apply_cors_headers(response.headers_mut(), origin.as_deref());
     response
 }
 
-fn apply_cors_headers(headers: &mut HeaderMap) {
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
+fn apply_cors_headers(headers: &mut HeaderMap, origin: Option<&str>) {
+    if let Some(origin_str) = origin.filter(|o| is_allowed_origin(o)) {
+        if let Ok(val) = HeaderValue::from_str(origin_str) {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("GET, HEAD, OPTIONS"),
@@ -97,9 +159,13 @@ fn apply_cors_headers(headers: &mut HeaderMap) {
 
 async fn serve_clip(
     State(state): State<MediaServerState>,
-    AxumPath(clip_id): AxumPath<String>,
+    AxumPath((token, clip_id)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
+    if !constant_time_eq(token.as_bytes(), state.auth_token.as_bytes()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
     let clips_dir = state
         .clips_dir
         .read()
@@ -120,9 +186,13 @@ async fn serve_clip(
 
 async fn serve_preview(
     State(state): State<MediaServerState>,
-    AxumPath(filename): AxumPath<String>,
+    AxumPath((token, filename)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
+    if !constant_time_eq(token.as_bytes(), state.auth_token.as_bytes()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
     let resolved = match resolve_preview_path(&state.cache_dir, &filename) {
         Ok(path) => path,
         Err(status) => return status.into_response(),
@@ -263,6 +333,7 @@ async fn serve_file_with_range(
                 return Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CACHE_CONTROL, "no-store")
                     .header(header::CONTENT_TYPE, content_type)
                     .header(header::CONTENT_LENGTH, content_len.to_string())
                     .header(
@@ -276,6 +347,7 @@ async fn serve_file_with_range(
                 return Response::builder()
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CACHE_CONTROL, "no-store")
                     .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
                     .body(Body::empty())
                     .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
@@ -288,6 +360,7 @@ async fn serve_file_with_range(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, total_len.to_string())
         .body(Body::from_stream(stream))
@@ -349,5 +422,26 @@ mod tests {
         assert!(!validate_preview_filename("sub/track.m4a"));
         assert!(!validate_preview_filename("sub\\track.m4a"));
         assert!(!validate_preview_filename("foo..bar.m4a"));
+    }
+
+    #[test]
+    fn validates_allowed_cors_origins_only() {
+        assert!(is_allowed_origin("http://tauri.localhost"));
+        assert!(is_allowed_origin("https://tauri.localhost"));
+        assert!(is_allowed_origin("tauri://localhost"));
+        assert!(is_allowed_origin("http://localhost:1420"));
+        assert!(is_allowed_origin("http://127.0.0.1:8080"));
+        assert!(!is_allowed_origin("https://evil.example"));
+        assert!(!is_allowed_origin("http://localhost:abc"));
+        assert!(!is_allowed_origin("*"));
+    }
+
+    #[test]
+    fn generates_hex_token_and_compares_constant_time() {
+        let tok = generate_launch_token();
+        assert_eq!(tok.len(), 32);
+        assert!(tok.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(constant_time_eq(tok.as_bytes(), tok.as_bytes()));
+        assert!(!constant_time_eq(tok.as_bytes(), b"wrong"));
     }
 }
