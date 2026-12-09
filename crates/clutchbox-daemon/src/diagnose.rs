@@ -64,6 +64,12 @@ pub fn run_diagnostics(config: &AppConfig, config_path: &Path) -> String {
     );
     let _ = writeln!(
         out,
+        "Capture Mode: {} | Monitor Index: {}",
+        config.video.capture_mode.label(),
+        config.video.monitor_index
+    );
+    let _ = writeln!(
+        out,
         "CS2 scaling : {} | LoL scaling: {} | GSI port: {}",
         config.cs2.scaling.label(),
         config.lol.scaling.label(),
@@ -83,6 +89,28 @@ pub fn run_diagnostics(config: &AppConfig, config_path: &Path) -> String {
             .unwrap_or("Default"),
         config.audio.track_bitrate_kbps
     );
+    let _ = writeln!(
+        out,
+        "Hype Detector: enabled={} | sensitivity={:?} | cooldown={}s",
+        config.audio.hype_detector.enabled,
+        config.audio.hype_detector.sensitivity,
+        config.audio.hype_detector.cooldown_secs
+    );
+
+    let monitors = clutchbox_capture::list_monitors();
+    if monitors.is_empty() {
+        let _ = writeln!(out, "Monitors    : none detected");
+    } else {
+        let _ = writeln!(out, "Monitors    :");
+        for m in &monitors {
+            let primary_tag = if m.is_primary { " (primary)" } else { "" };
+            let _ = writeln!(
+                out,
+                "  [{}] {} ({}x{}){}",
+                m.index, m.name, m.width, m.height, primary_tag
+            );
+        }
+    }
 
     let mics = clutchbox_capture::audio::list_microphone_devices();
     if !mics.is_empty() {

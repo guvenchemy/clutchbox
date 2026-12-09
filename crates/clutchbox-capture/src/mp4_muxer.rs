@@ -334,6 +334,12 @@ mod tests {
                 label: "3K".into(),
                 detail: Some("AK-47".into()),
             }],
+            title: None,
+            favorite: false,
+            map_name: None,
+            champion: None,
+            weapons: Vec::new(),
+            match_info: None,
         };
 
         let tmp_dir = std::env::temp_dir().join(format!("clutchbox_mp4_test_{}", std::process::id()));
@@ -374,6 +380,12 @@ mod tests {
                 source: "Discord.exe".into(),
             }],
             markers: Vec::new(),
+            title: None,
+            favorite: false,
+            map_name: None,
+            champion: None,
+            weapons: Vec::new(),
+            match_info: None,
         }
     }
 

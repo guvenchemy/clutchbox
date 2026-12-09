@@ -23,6 +23,8 @@ pub struct TrimExportRequest {
     pub tracks: Vec<AudioMixTrack>,
     pub reencode_video: bool,
     pub output_name: Option<String>,
+    #[serde(default)]
+    pub target_max_mb: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,34 +99,95 @@ pub fn build_ffmpeg_trim_mix_args(
         "0:v:0".to_string(),
     ];
 
-    if req.reencode_video {
+    let active: Vec<&AudioMixTrack> = req
+        .tracks
+        .iter()
+        .filter(|t| !t.muted && t.gain.is_finite() && t.gain > 0.001)
+        .collect();
+
+    let budget_audio_kbps = if let Some(raw_mb) = req.target_max_mb {
+        if !raw_mb.is_finite() || raw_mb <= 0.5 {
+            bail!("invalid target_max_mb: {raw_mb}");
+        }
+        let max_mb = raw_mb.clamp(1.0, 500.0);
+        let duration = (req.end_secs - req.start_secs).max(0.5);
+        let has_audio = req.tracks.is_empty() || !active.is_empty();
+        let audio_kbps: u32 = if !has_audio {
+            0
+        } else if raw_mb <= 10.5 && duration >= 40.0 {
+            96
+        } else {
+            128
+        };
+
+        let total_kbps = (max_mb * 0.94 * 8192.0) / duration;
+        let video_kbps = (total_kbps - f64::from(audio_kbps))
+            .clamp(250.0, 25_000.0)
+            .round() as u32;
+        let maxrate_kbps = ((video_kbps as f64) * 1.2).round() as u32;
+        let bufsize_kbps = video_kbps.saturating_mul(2);
+
         args.extend([
             "-c:v".to_string(),
             "libx264".to_string(),
             "-preset".to_string(),
-            "veryfast".to_string(),
-            "-crf".to_string(),
-            "18".to_string(),
+            "fast".to_string(),
+            "-b:v".to_string(),
+            format!("{video_kbps}k"),
+            "-maxrate".to_string(),
+            format!("{maxrate_kbps}k"),
+            "-bufsize".to_string(),
+            format!("{bufsize_kbps}k"),
             "-pix_fmt".to_string(),
             "yuv420p".to_string(),
         ]);
+
+        if video_kbps < 1400 && duration >= 30.0 {
+            args.extend([
+                "-vf".to_string(),
+                "scale=-2:min(720\\,ih)".to_string(),
+            ]);
+        }
+
+        Some(audio_kbps)
     } else {
-        args.extend(["-c:v".to_string(), "copy".to_string()]);
-    }
+        if req.reencode_video {
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-crf".to_string(),
+                "18".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        } else {
+            args.extend(["-c:v".to_string(), "copy".to_string()]);
+        }
+        None
+    };
 
     if req.tracks.is_empty() {
-        args.extend([
-            "-map".to_string(),
-            "0:a?".to_string(),
-            "-c:a".to_string(),
-            "copy".to_string(),
-        ]);
+        if let Some(audio_kbps) = budget_audio_kbps {
+            args.extend([
+                "-map".to_string(),
+                "0:a:0?".to_string(),
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                format!("{audio_kbps}k"),
+            ]);
+        } else {
+            args.extend([
+                "-map".to_string(),
+                "0:a?".to_string(),
+                "-c:a".to_string(),
+                "copy".to_string(),
+            ]);
+        }
     } else {
-        let active: Vec<&AudioMixTrack> = req
-            .tracks
-            .iter()
-            .filter(|t| !t.muted && t.gain.is_finite() && t.gain > 0.001)
-            .collect();
+        let audio_bitrate = format!("{}k", budget_audio_kbps.unwrap_or(192));
 
         match active.len() {
             0 => {
@@ -141,7 +204,7 @@ pub fn build_ffmpeg_trim_mix_args(
                     "-c:a".to_string(),
                     "aac".to_string(),
                     "-b:a".to_string(),
-                    "192k".to_string(),
+                    audio_bitrate,
                 ]);
             }
             n => {
@@ -168,7 +231,7 @@ pub fn build_ffmpeg_trim_mix_args(
                     "-c:a".to_string(),
                     "aac".to_string(),
                     "-b:a".to_string(),
-                    "192k".to_string(),
+                    audio_bitrate,
                 ]);
             }
         }
@@ -339,6 +402,7 @@ mod tests {
             tracks,
             reencode_video,
             output_name: None,
+            target_max_mb: None,
         }
     }
 
@@ -471,5 +535,55 @@ mod tests {
 
         req.start_secs = f64::NAN;
         assert!(build_ffmpeg_trim_mix_args(Path::new("in.mp4"), Path::new("out.mp4"), &req).is_err());
+    }
+
+    #[test]
+    fn builds_discord_10mb_budget_args_for_short_clip() {
+        let mut req = base_req(Vec::new(), false);
+        req.start_secs = 0.0;
+        req.end_secs = 15.0;
+        req.target_max_mb = Some(10.0);
+
+        let args = build_ffmpeg_trim_mix_args(Path::new("in.mp4"), Path::new("out.mp4"), &req)
+            .unwrap();
+
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(args.windows(2).any(|w| w == ["-preset", "fast"]));
+        assert!(args.windows(2).any(|w| w == ["-b:v", "5006k"]));
+        assert!(args.windows(2).any(|w| w == ["-maxrate", "6007k"]));
+        assert!(args.windows(2).any(|w| w == ["-bufsize", "10012k"]));
+        assert!(args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(!args.contains(&"-vf".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:a:0?"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(args.windows(2).any(|w| w == ["-b:a", "128k"]));
+    }
+
+    #[test]
+    fn builds_discord_10mb_budget_args_scales_720p_for_long_clip() {
+        let mut req = base_req(
+            vec![AudioMixTrack {
+                track_index: 0,
+                gain: 1.0,
+                muted: false,
+            }],
+            false,
+        );
+        req.start_secs = 0.0;
+        req.end_secs = 60.0;
+        req.target_max_mb = Some(10.0);
+
+        let args = build_ffmpeg_trim_mix_args(Path::new("in.mp4"), Path::new("out.mp4"), &req)
+            .unwrap();
+
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(args.windows(2).any(|w| w == ["-preset", "fast"]));
+        assert!(args.windows(2).any(|w| w == ["-b:v", "1187k"]));
+        assert!(args.windows(2).any(|w| w == ["-maxrate", "1424k"]));
+        assert!(args.windows(2).any(|w| w == ["-bufsize", "2374k"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-vf", "scale=-2:min(720\\,ih)"]));
+        assert!(args.windows(2).any(|w| w == ["-b:a", "96k"]));
     }
 }

@@ -67,14 +67,19 @@ const state = {
     ffmpeg_available: false,
     ffmpeg_path: null,
     microphones: [],
+    monitors: [],
     cs2_cfg_dir: null,
     cs2_gsi_installed: false,
     media_server_url: "",
   },
   clips: [],
+  storageSummary: null,
   filterGame: "all",
   searchQuery: "",
   selectedClipId: null,
+  multiSelectMode: false,
+  selectedClipIds: new Set(),
+  isRenamingTitle: false,
 
   // Active clip playback & trim
   durationSecs: 0,
@@ -116,16 +121,33 @@ const dom = {
   btnRefresh: document.getElementById("btn-refresh"),
 
   // Clips Sidebar
-  clipSearch: document.getElementById("clip-search"),
+  btnToggleMultiselect: document.getElementById("btn-toggle-multiselect"),
+  clipSearch: document.getElementById("clip-search-input"),
   filterPills: document.getElementById("game-filter-pills"),
+  storageSummaryStrip: document.getElementById("storage-summary-strip"),
   clipsList: document.getElementById("clips-list"),
+  bulkActionBar: document.getElementById("bulk-action-bar"),
+  bulkSelectedText: document.getElementById("bulk-selected-text"),
+  btnBulkSelectAll: document.getElementById("btn-bulk-select-all"),
+  btnBulkDelete: document.getElementById("btn-bulk-delete"),
+  bulkDeleteConfirmBox: document.getElementById("bulk-delete-confirm-box"),
+  bulkDeleteConfirmText: document.getElementById("bulk-delete-confirm-text"),
+  btnBulkDeleteConfirm: document.getElementById("btn-bulk-delete-confirm"),
+  btnBulkDeleteCancel: document.getElementById("btn-bulk-delete-cancel"),
 
   // Workspace
   workspaceEmpty: document.getElementById("workspace-empty"),
   workspaceEditor: document.getElementById("workspace-editor"),
+  btnActiveFavorite: document.getElementById("btn-active-favorite"),
   activeGameBadge: document.getElementById("active-game-badge"),
   activeTagBadge: document.getElementById("active-tag-badge"),
   activeClipName: document.getElementById("active-clip-name"),
+  btnRenameClip: document.getElementById("btn-rename-clip"),
+  clipRenameBox: document.getElementById("clip-rename-box"),
+  clipRenameInput: document.getElementById("clip-rename-input"),
+  btnRenameSave: document.getElementById("btn-rename-save"),
+  btnRenameCancel: document.getElementById("btn-rename-cancel"),
+  activeClipContextChips: document.getElementById("active-clip-context-chips"),
   activeClipSpecs: document.getElementById("active-clip-specs"),
   activeClipSize: document.getElementById("active-clip-size"),
   activeClipDate: document.getElementById("active-clip-date"),
@@ -169,7 +191,8 @@ const dom = {
   mixerFallbackBanner: document.getElementById("mixer-fallback-banner"),
   mixerFallbackText: document.getElementById("mixer-fallback-text"),
   mixerTracksGrid: document.getElementById("mixer-tracks-grid"),
-  chkReencodeVideo: document.getElementById("chk-reencode-video"),
+  exportModeSelect: document.getElementById("export-mode-select"),
+  exportModeHint: document.getElementById("export-mode-hint"),
   btnDeleteClip: document.getElementById("btn-delete-clip"),
   deleteConfirmBox: document.getElementById("delete-confirm-box"),
   btnDeleteConfirm: document.getElementById("btn-delete-confirm"),
@@ -192,6 +215,8 @@ const dom = {
   cfgVideoCodec: document.getElementById("cfg-video-codec"),
   cfgVideoBitrate: document.getElementById("cfg-video-bitrate"),
   cfgVideoKeyframe: document.getElementById("cfg-video-keyframe"),
+  cfgVideoCaptureMode: document.getElementById("cfg-video-capture-mode"),
+  cfgVideoMonitorIndex: document.getElementById("cfg-video-monitor-index"),
   cfgCs2Scaling: document.getElementById("cfg-cs2-scaling"),
   cfgLolScaling: document.getElementById("cfg-lol-scaling"),
 
@@ -209,6 +234,10 @@ const dom = {
   cfgAudioMicEnabled: document.getElementById("cfg-audio-mic-enabled"),
   cfgAudioMicDevice: document.getElementById("cfg-audio-mic-device"),
   cfgAudioBitrate: document.getElementById("cfg-audio-bitrate"),
+  cfgHypeEnabled: document.getElementById("cfg-hype-enabled"),
+  cfgHypeSensitivity: document.getElementById("cfg-hype-sensitivity"),
+  cfgHypeCooldown: document.getElementById("cfg-hype-cooldown"),
+  cfgHypeBothChannels: document.getElementById("cfg-hype-both-channels"),
 
   cfgCs2Enabled: document.getElementById("cfg-cs2-enabled"),
   cfgCs2Port: document.getElementById("cfg-cs2-port"),
@@ -252,6 +281,14 @@ function formatTime(secs) {
 function formatSizeMb(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 MB";
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatBytesCompact(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 10 * 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 function formatDateTr(isoOrMs) {
@@ -359,6 +396,50 @@ function getClipCreatedAt(clip) {
   return getClipMeta(clip)?.created_at ?? clip?.created_at ?? clip?.modified_at ?? clip?.modified_ms ?? null;
 }
 
+function getClipDisplayTitle(clip) {
+  const rawTitle = clip?.title ?? getClipMeta(clip)?.title;
+  if (typeof rawTitle === "string" && rawTitle.trim()) {
+    return rawTitle.trim();
+  }
+  return getClipFilename(clip);
+}
+
+function getClipContextChips(clip) {
+  const meta = getClipMeta(clip);
+  const mapName = clip?.map_name ?? meta?.map_name ?? null;
+  const champion = clip?.champion ?? meta?.champion ?? null;
+  const weapons = Array.isArray(clip?.weapons)
+    ? clip.weapons
+    : Array.isArray(meta?.weapons)
+      ? meta.weapons
+      : [];
+  const matchInfo = clip?.match_info ?? meta?.match_info ?? null;
+
+  const chips = [];
+  if (mapName && String(mapName).trim()) {
+    chips.push({ kind: "map", text: String(mapName).trim(), title: "Harita" });
+  }
+  if (champion && String(champion).trim()) {
+    chips.push({ kind: "champion", text: String(champion).trim(), title: "Şampiyon" });
+  }
+  if (weapons.length > 0 && String(weapons[0]).trim()) {
+    chips.push({ kind: "weapon", text: String(weapons[0]).trim(), title: "Silah" });
+  }
+  if (matchInfo && String(matchInfo).trim()) {
+    chips.push({ kind: "match", text: String(matchInfo).trim(), title: "Maç / Skor" });
+  }
+  return chips;
+}
+
+function renderContextChipsHtml(clip) {
+  return getClipContextChips(clip)
+    .map(
+      (c) =>
+        `<span class="context-chip context-chip-${escapeHtml(c.kind)}" title="${escapeHtml(c.title)}">${escapeHtml(c.text)}</span>`
+    )
+    .join("");
+}
+
 function buildClipMediaUrl(clipId) {
   const base = (state.systemInfo.media_server_url || "").replace(/\/+$/, "");
   const cleanId = String(clipId || "").replace(/^\/+/, "");
@@ -411,27 +492,148 @@ function renderSystemInfo() {
   dom.cs2CfgDirText.textContent = info.cs2_cfg_dir || "Steam CS2 cfg klasörü henüz tespit edilmedi";
 
   populateMicrophoneSelect();
+  populateMonitorSelect();
 }
 
 // ============================================================================
-// Clips List & Filtering
+// Clips List, Storage Summary, Multi-Select & Filtering
 // ============================================================================
+function computeLocalStorageSummary(clips) {
+  const summary = {
+    total_clips: 0,
+    total_bytes: 0,
+    favorite_clips: 0,
+    by_game: {},
+  };
+  for (const clip of clips) {
+    const size = Number(clip?.size_bytes) || 0;
+    summary.total_clips += 1;
+    summary.total_bytes += size;
+    if (clip?.favorite) summary.favorite_clips += 1;
+    const gameKey = clip?.game || getClipFolderCategory(clip) || "other";
+    if (!summary.by_game[gameKey]) {
+      summary.by_game[gameKey] = { clips: 0, bytes: 0 };
+    }
+    summary.by_game[gameKey].clips += 1;
+    summary.by_game[gameKey].bytes += size;
+  }
+  return summary;
+}
+
+function renderStorageSummary() {
+  if (!dom.storageSummaryStrip) return;
+  const summary = state.storageSummary || computeLocalStorageSummary(state.clips);
+  const parts = [
+    `${summary.total_clips || 0} klip`,
+    formatBytesCompact(summary.total_bytes || 0),
+  ];
+
+  const byGameEntries = Object.entries(summary.by_game || {}).filter(
+    ([, stats]) => (stats?.clips || 0) > 0 || (stats?.bytes || 0) > 0
+  );
+  const gameOrder = { cs2: 0, lol: 1, test: 2, exports: 3 };
+  byGameEntries.sort(([aKey, aVal], [bKey, bVal]) => {
+    const aNorm = aKey.toLowerCase();
+    const bNorm = bKey.toLowerCase();
+    const aOrd = gameOrder[aNorm] ?? 99;
+    const bOrd = gameOrder[bNorm] ?? 99;
+    if (aOrd !== bOrd) return aOrd - bOrd;
+    return (bVal?.bytes || 0) - (aVal?.bytes || 0);
+  });
+
+  for (const [gameKey, stats] of byGameEntries) {
+    const label = getGameBadgeDisplay(gameKey.toLowerCase()).text;
+    parts.push(`${label}: ${formatBytesCompact(stats.bytes || 0)}`);
+  }
+
+  dom.storageSummaryStrip.textContent = parts.join(" · ");
+}
+
+async function refreshStorageSummary() {
+  try {
+    const summary = await invokeCmd("get_storage_summary");
+    if (summary && typeof summary === "object") {
+      state.storageSummary = summary;
+    } else {
+      state.storageSummary = computeLocalStorageSummary(state.clips);
+    }
+  } catch (_) {
+    state.storageSummary = computeLocalStorageSummary(state.clips);
+  }
+  renderStorageSummary();
+}
+
 function getFilteredClips() {
   const q = state.searchQuery.trim().toLowerCase();
   return state.clips.filter((clip) => {
     const cat = getClipFolderCategory(clip);
-    if (state.filterGame !== "all" && cat !== state.filterGame) {
+    if (state.filterGame === "favorites") {
+      if (!clip.favorite) return false;
+    } else if (state.filterGame !== "all" && cat !== state.filterGame) {
       return false;
     }
     if (!q) return true;
+
+    const meta = getClipMeta(clip);
+    const title = String(clip?.title ?? meta?.title ?? "").toLowerCase();
     const fname = getClipFilename(clip).toLowerCase();
     const tag = getClipPrimaryTag(clip).toLowerCase();
+    const mapName = String(clip?.map_name ?? meta?.map_name ?? "").toLowerCase();
+    const champion = String(clip?.champion ?? meta?.champion ?? "").toLowerCase();
+    const weapons = (Array.isArray(clip?.weapons) ? clip.weapons : meta?.weapons || [])
+      .join(" ")
+      .toLowerCase();
+    const matchInfo = String(clip?.match_info ?? meta?.match_info ?? "").toLowerCase();
     const markersText = getClipMarkers(clip)
       .map((m) => `${m.label || ""} ${m.detail || ""}`)
       .join(" ")
       .toLowerCase();
-    return fname.includes(q) || tag.includes(q) || cat.includes(q) || markersText.includes(q);
+
+    return (
+      title.includes(q) ||
+      fname.includes(q) ||
+      tag.includes(q) ||
+      cat.includes(q) ||
+      mapName.includes(q) ||
+      champion.includes(q) ||
+      weapons.includes(q) ||
+      matchInfo.includes(q) ||
+      markersText.includes(q)
+    );
   });
+}
+
+function renderBulkActionBar() {
+  if (!dom.bulkActionBar) return;
+  dom.btnToggleMultiselect.classList.toggle("active", state.multiSelectMode);
+  dom.btnToggleMultiselect.textContent = state.multiSelectMode ? "Seçimi Kapat" : "Toplu Seç";
+  dom.bulkActionBar.classList.toggle("hidden", !state.multiSelectMode);
+
+  if (!state.multiSelectMode) {
+    dom.bulkDeleteConfirmBox.classList.add("hidden");
+    return;
+  }
+
+  let selectedCount = 0;
+  let selectedBytes = 0;
+  for (const clip of state.clips) {
+    if (state.selectedClipIds.has(clip.id)) {
+      selectedCount += 1;
+      selectedBytes += Number(clip.size_bytes) || 0;
+    }
+  }
+
+  dom.bulkSelectedText.textContent = `${selectedCount} klip seçili (${formatBytesCompact(selectedBytes)})`;
+  dom.btnBulkDelete.disabled = selectedCount === 0;
+  if (selectedCount === 0) {
+    dom.bulkDeleteConfirmBox.classList.add("hidden");
+  }
+
+  const filtered = getFilteredClips();
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((c) => state.selectedClipIds.has(c.id));
+  dom.btnBulkSelectAll.textContent = allFilteredSelected ? "Seçimi Temizle" : "Tümünü Seç";
+  dom.btnBulkSelectAll.disabled = filtered.length === 0;
 }
 
 function renderClipsList() {
@@ -444,6 +646,7 @@ function renderClipsList() {
         ? "Klip klasöründe henüz kayıtlı klip bulunamadı."
         : "Arama veya filtre kriterlerine uygun klip yok."
     }</div>`;
+    renderBulkActionBar();
     return;
   }
 
@@ -455,19 +658,35 @@ function renderClipsList() {
       const durSecs = getClipDurationSecs(clip);
       const markers = getClipMarkers(clip);
       const selected = clip.id === state.selectedClipId;
+      const checked = state.selectedClipIds.has(clip.id);
       const dateStr = formatDateTr(getClipCreatedAt(clip));
       const sizeStr = formatSizeMb(clip.size_bytes);
+      const displayTitle = getClipDisplayTitle(clip);
+      const filename = getClipFilename(clip);
+      const titleTooltip =
+        displayTitle !== filename ? `${displayTitle} (${filename})` : filename;
+      const contextChipsHtml = renderContextChipsHtml(clip);
+      const fav = Boolean(clip.favorite);
 
       return `
-        <button type="button" class="clip-card ${selected ? "selected" : ""}" data-clip-id="${escapeHtml(clip.id)}">
+        <div class="clip-card ${selected ? "selected" : ""} ${state.multiSelectMode && checked ? "is-checked" : ""}" role="button" tabindex="0" data-clip-id="${escapeHtml(clip.id)}">
           <div class="clip-card-top">
             <div class="clip-badges">
+              ${
+                state.multiSelectMode
+                  ? `<input type="checkbox" class="clip-select-checkbox" data-clip-id="${escapeHtml(clip.id)}" ${checked ? "checked" : ""} aria-label="Klibi seç" />`
+                  : ""
+              }
               <span class="game-badge ${badge.cls}">${escapeHtml(badge.text)}</span>
               ${tag ? `<span class="tag-badge">${escapeHtml(formatPrimaryTag(tag))}</span>` : ""}
             </div>
-            <span class="clip-duration-badge">${durSecs > 0 ? formatTime(durSecs) : "--:--"}</span>
+            <div class="clip-card-top-right">
+              <button type="button" class="btn-favorite ${fav ? "is-fav" : ""}" data-action="toggle-favorite" data-clip-id="${escapeHtml(clip.id)}" title="${fav ? "Favorilerden çıkar" : "Favorilere ekle"}" aria-label="${fav ? "Favorilerden çıkar" : "Favorilere ekle"}" aria-pressed="${fav ? "true" : "false"}">${fav ? "★" : "☆"}</button>
+              <span class="clip-duration-badge">${durSecs > 0 ? formatTime(durSecs) : "--:--"}</span>
+            </div>
           </div>
-          <div class="clip-card-name" title="${escapeHtml(getClipFilename(clip))}">${escapeHtml(getClipFilename(clip))}</div>
+          <div class="clip-card-name" title="${escapeHtml(titleTooltip)}">${escapeHtml(displayTitle)}</div>
+          ${contextChipsHtml ? `<div class="clip-meta-chips">${contextChipsHtml}</div>` : ""}
           <div class="clip-card-meta">
             <div class="clip-card-meta-left">
               <span>${escapeHtml(sizeStr)}</span>
@@ -480,10 +699,12 @@ function renderClipsList() {
                 : ""
             }
           </div>
-        </button>
+        </div>
       `;
     })
     .join("");
+
+  renderBulkActionBar();
 }
 
 // ============================================================================
@@ -822,28 +1043,20 @@ function renderClipMarkers(clip) {
   });
 }
 
-async function selectClip(clipId) {
-  const clip = state.clips.find((c) => c.id === clipId);
+function updateActiveClipHeader(clip) {
   if (!clip) return;
-
-  state.selectedClipId = clip.id;
-  state.clipLoadSeq += 1;
-  const loadSeq = state.clipLoadSeq;
-
-  // Reset inline delete confirmation
-  dom.deleteConfirmBox.classList.add("hidden");
-  dom.btnDeleteClip.classList.remove("hidden");
-
-  renderClipsList();
-
-  dom.workspaceEmpty.classList.add("hidden");
-  dom.workspaceEditor.classList.remove("hidden");
-
-  // Header metadata
   const cat = getClipFolderCategory(clip);
   const badge = getGameBadgeDisplay(cat);
   const meta = getClipMeta(clip);
   const tag = getClipPrimaryTag(clip);
+  const fav = Boolean(clip.favorite);
+  const displayTitle = getClipDisplayTitle(clip);
+  const filename = getClipFilename(clip);
+
+  dom.btnActiveFavorite.textContent = fav ? "★" : "☆";
+  dom.btnActiveFavorite.classList.toggle("is-fav", fav);
+  dom.btnActiveFavorite.setAttribute("aria-pressed", fav ? "true" : "false");
+  dom.btnActiveFavorite.title = fav ? "Favorilerden çıkar" : "Favorilere ekle";
 
   dom.activeGameBadge.textContent = badge.text;
   dom.activeGameBadge.className = `game-badge ${badge.cls}`;
@@ -853,7 +1066,14 @@ async function selectClip(clipId) {
   } else {
     dom.activeTagBadge.classList.add("hidden");
   }
-  dom.activeClipName.textContent = getClipFilename(clip);
+
+  dom.activeClipName.textContent = displayTitle;
+  dom.activeClipName.title = displayTitle !== filename ? `${displayTitle} (${filename})` : filename;
+
+  const chipsHtml = renderContextChipsHtml(clip);
+  dom.activeClipContextChips.innerHTML = chipsHtml;
+  dom.activeClipContextChips.classList.toggle("hidden", !chipsHtml);
+
   const specW = clip.width ?? meta?.width;
   const specH = clip.height ?? meta?.height;
   const specFps = clip.fps ?? meta?.fps;
@@ -864,6 +1084,97 @@ async function selectClip(clipId) {
       : "MP4 Video";
   dom.activeClipSize.textContent = formatSizeMb(clip.size_bytes);
   dom.activeClipDate.textContent = formatDateTr(getClipCreatedAt(clip));
+}
+
+function openClipRename() {
+  const clip = getSelectedClip();
+  if (!clip) return;
+  state.isRenamingTitle = true;
+  dom.activeClipName.classList.add("hidden");
+  dom.btnRenameClip.classList.add("hidden");
+  dom.clipRenameBox.classList.remove("hidden");
+  dom.clipRenameInput.value = clip.title || "";
+  dom.clipRenameInput.focus();
+  dom.clipRenameInput.select();
+}
+
+function closeClipRename() {
+  state.isRenamingTitle = false;
+  dom.clipRenameBox.classList.add("hidden");
+  dom.activeClipName.classList.remove("hidden");
+  dom.btnRenameClip.classList.remove("hidden");
+}
+
+async function saveClipRename() {
+  const clip = getSelectedClip();
+  if (!clip) return;
+  const raw = dom.clipRenameInput.value.trim();
+  const newTitle = raw.length > 0 ? raw : null;
+
+  dom.btnRenameSave.disabled = true;
+  try {
+    const updated = await invokeCmd("rename_clip_title", {
+      clipId: clip.id,
+      title: newTitle,
+    });
+    const idx = state.clips.findIndex((c) => c.id === clip.id);
+    if (idx !== -1 && updated) {
+      state.clips[idx] = { ...state.clips[idx], ...updated };
+    }
+    const current = state.clips.find((c) => c.id === clip.id) || clip;
+    closeClipRename();
+    updateActiveClipHeader(current);
+    renderClipsList();
+    showToast("Başlık Güncellendi", getClipDisplayTitle(current), "success", 2500);
+  } catch (err) {
+    showToast("Başlık Güncellenemedi", err?.message || String(err), "error");
+  } finally {
+    dom.btnRenameSave.disabled = false;
+  }
+}
+
+async function toggleClipFavorite(clipId) {
+  const idx = state.clips.findIndex((c) => c.id === clipId);
+  if (idx === -1) return;
+  const clip = state.clips[idx];
+  const nextFav = !clip.favorite;
+
+  try {
+    const updated = await invokeCmd("set_clip_favorite", {
+      clipId,
+      favorite: nextFav,
+    });
+    state.clips[idx] = updated ? { ...clip, ...updated } : { ...clip, favorite: nextFav };
+    if (state.selectedClipId === clipId) {
+      updateActiveClipHeader(state.clips[idx]);
+    }
+    renderClipsList();
+    await refreshStorageSummary();
+  } catch (err) {
+    showToast("Favori Güncellenemedi", err?.message || String(err), "error");
+  }
+}
+
+async function selectClip(clipId) {
+  const clip = state.clips.find((c) => c.id === clipId);
+  if (!clip) return;
+
+  state.selectedClipId = clip.id;
+  state.clipLoadSeq += 1;
+  const loadSeq = state.clipLoadSeq;
+
+  // Reset inline states
+  closeClipRename();
+  dom.deleteConfirmBox.classList.add("hidden");
+  dom.btnDeleteClip.classList.remove("hidden");
+
+  renderClipsList();
+
+  dom.workspaceEmpty.classList.add("hidden");
+  dom.workspaceEditor.classList.remove("hidden");
+
+  // Header metadata
+  updateActiveClipHeader(clip);
 
   // Reset playback state
   dom.player.pause();
@@ -903,6 +1214,7 @@ function togglePlayPause() {
 function clearWorkspace() {
   state.selectedClipId = null;
   state.clipLoadSeq += 1;
+  closeClipRename();
   teardownAudioMixer();
   dom.player.pause();
   dom.player.removeAttribute("src");
@@ -914,7 +1226,19 @@ function clearWorkspace() {
 // ============================================================================
 // Export & Delete Clip
 // ============================================================================
-async function handleExportClip() {
+const EXPORT_MODE_HINTS = {
+  copy: "Anında kayıpsız stream copy uygulanır; özel ses miksajı varsa ses yeniden kodlanır.",
+  hq: "Tam kare hassasiyetle yüksek kaliteli H.264 yeniden kodlama uygulanır.",
+  discord10: "Otomatik 2 geçişli sıkıştırma ile çıktı boyutu <10 MB olarak hedeflenir.",
+};
+
+function updateExportModeHint() {
+  if (!dom.exportModeSelect || !dom.exportModeHint) return;
+  dom.exportModeHint.textContent =
+    EXPORT_MODE_HINTS[dom.exportModeSelect.value] || EXPORT_MODE_HINTS.copy;
+}
+
+async function exportCurrentClip() {
   const clip = getSelectedClip();
   if (!clip || state.isExporting) return;
 
@@ -941,23 +1265,28 @@ async function handleExportClip() {
       }
     }
 
+    const mode = dom.exportModeSelect?.value || "copy";
+    const reencodeVideo = mode === "hq" || mode === "discord10";
+    const targetMaxMb = mode === "discord10" ? 9.8 : null;
+
     const request = {
       clip_id: clip.id,
       start_secs: Number(state.trimStart.toFixed(3)),
       end_secs: Number(state.trimEnd.toFixed(3)),
       tracks: tracksPayload,
-      reencode_video: Boolean(dom.chkReencodeVideo.checked),
+      reencode_video: reencodeVideo,
       output_name: null,
+      target_max_mb: targetMaxMb,
     };
 
     const res = await invokeCmd("export_clip", { request });
     showToast(
       "Klip Dışa Aktarıldı",
-      `${res.output_path} (${formatSizeMb(res.size_bytes)})`,
+      `${res.output_path} · Boyut: ${formatSizeMb(res.size_bytes)}`,
       "success",
       6500
     );
-    await refreshClipsOnly();
+    await Promise.all([refreshClipsOnly(), refreshStorageSummary()]);
   } catch (err) {
     showToast("Dışa Aktarma Başarısız", err?.message || String(err), "error", 6500);
   } finally {
@@ -967,6 +1296,10 @@ async function handleExportClip() {
   }
 }
 
+async function handleExportClip() {
+  return exportCurrentClip();
+}
+
 async function handleDeleteConfirmed() {
   const clip = getSelectedClip();
   if (!clip) return;
@@ -974,14 +1307,74 @@ async function handleDeleteConfirmed() {
 
   try {
     await invokeCmd("delete_clip", { clipId });
-    showToast("Klip Silindi", getClipFilename(clip), "success");
+    state.selectedClipIds.delete(clipId);
+    showToast("Klip Silindi", getClipDisplayTitle(clip), "success");
     clearWorkspace();
-    await refreshClipsOnly();
+    await Promise.all([refreshClipsOnly(), refreshStorageSummary()]);
     if (state.clips.length > 0) {
       await selectClip(state.clips[0].id);
     }
   } catch (err) {
     showToast("Silme Hatası", err?.message || String(err), "error");
+  }
+}
+
+async function handleBulkDeleteConfirmed() {
+  const clipIds = Array.from(state.selectedClipIds);
+  if (clipIds.length === 0) return;
+
+  dom.btnBulkDeleteConfirm.disabled = true;
+  try {
+    const res = await invokeCmd("delete_clips_bulk", { clipIds });
+    const deletedCount = Number(res?.deleted || 0);
+    const freedBytes = Number(res?.freed_bytes || 0);
+    const failed = Array.isArray(res?.failed) ? res.failed : [];
+
+    const failedIds = new Set(
+      failed.map((msg) => String(msg).split(":")[0]).filter(Boolean)
+    );
+    for (const id of clipIds) {
+      if (!failedIds.has(id)) {
+        state.selectedClipIds.delete(id);
+      }
+    }
+
+    const activeWasDeleted =
+      state.selectedClipId && clipIds.includes(state.selectedClipId) && !failedIds.has(state.selectedClipId);
+    if (activeWasDeleted) {
+      clearWorkspace();
+    }
+
+    dom.bulkDeleteConfirmBox.classList.add("hidden");
+    if (failed.length === 0) {
+      state.multiSelectMode = false;
+    }
+
+    await Promise.all([refreshClipsOnly(), refreshStorageSummary()]);
+
+    if (activeWasDeleted && state.clips.length > 0) {
+      await selectClip(state.clips[0].id);
+    }
+
+    if (failed.length > 0) {
+      showToast(
+        "Toplu Silme Kısmen Tamamlandı",
+        `${deletedCount} silindi (${formatBytesCompact(freedBytes)}), ${failed.length} başarısız.`,
+        "error",
+        6500
+      );
+    } else {
+      showToast(
+        "Seçili Klipler Silindi",
+        `${deletedCount} klip silindi · ${formatBytesCompact(freedBytes)} alan açıldı.`,
+        "success",
+        4500
+      );
+    }
+  } catch (err) {
+    showToast("Toplu Silme Hatası", err?.message || String(err), "error");
+  } finally {
+    dom.btnBulkDeleteConfirm.disabled = false;
   }
 }
 
@@ -1025,6 +1418,41 @@ function populateMicrophoneSelect() {
   select.value = currentVal || "";
 }
 
+function populateMonitorSelect() {
+  const select = dom.cfgVideoMonitorIndex;
+  if (!select) return;
+  const rawCurrent = state.draftConfig?.video?.monitor_index ?? 0;
+  const currentVal = Number.isFinite(Number(rawCurrent)) ? String(Number(rawCurrent)) : "0";
+  const monitors = Array.isArray(state.systemInfo.monitors) ? state.systemInfo.monitors : [];
+
+  select.innerHTML = "";
+  if (monitors.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "0";
+    opt.textContent = "Monitör #0 (Birincil)";
+    select.appendChild(opt);
+  } else {
+    for (const m of monitors) {
+      const idx = Number(m.index ?? 0);
+      const opt = document.createElement("option");
+      opt.value = String(idx);
+      const resLabel = m.width && m.height ? `${m.width}x${m.height}` : "Bilinmeyen";
+      opt.textContent = `#${idx} — ${resLabel}${m.is_primary ? " (Birincil)" : ""}`;
+      if (m.name) opt.title = m.name;
+      select.appendChild(opt);
+    }
+  }
+
+  const hasCurrent = Array.from(select.options).some((opt) => opt.value === currentVal);
+  if (!hasCurrent) {
+    const opt = document.createElement("option");
+    opt.value = currentVal;
+    opt.textContent = `Monitör #${currentVal} (Bağlı Değil)`;
+    select.appendChild(opt);
+  }
+  select.value = currentVal;
+}
+
 function renderRamBadge(mib) {
   const formatted = Number.isFinite(mib) ? `${mib.toFixed(1)} MiB` : "— MiB";
   dom.ramEstimatorValue.textContent = formatted;
@@ -1058,6 +1486,12 @@ function populateSettingsForm(cfg) {
       ? String(cfg.video.bitrate_mbps_override)
       : "";
   dom.cfgVideoKeyframe.value = String(cfg.video?.keyframe_interval_secs ?? 1);
+  dom.cfgVideoCaptureMode.value =
+    cfg.video?.capture_mode === "game_window" ? "game_window" : "display";
+  populateMonitorSelect();
+  dom.cfgVideoMonitorIndex.value = String(
+    Number.isFinite(Number(cfg.video?.monitor_index)) ? Number(cfg.video.monitor_index) : 0
+  );
 
   // scaling
   dom.cfgCs2Scaling.value = cfg.cs2?.scaling ?? "stretch_to_fill";
@@ -1081,6 +1515,17 @@ function populateSettingsForm(cfg) {
   populateMicrophoneSelect();
   dom.cfgAudioMicDevice.value = cfg.audio?.mic_device_name ?? "";
   dom.cfgAudioBitrate.value = String(cfg.audio?.track_bitrate_kbps ?? 192);
+
+  const hype = cfg.audio?.hype_detector || {};
+  dom.cfgHypeEnabled.checked = hype.enabled !== undefined ? Boolean(hype.enabled) : true;
+  dom.cfgHypeSensitivity.value = ["low", "medium", "high"].includes(hype.sensitivity)
+    ? hype.sensitivity
+    : "medium";
+  dom.cfgHypeCooldown.value = String(hype.cooldown_secs ?? 60);
+  dom.cfgHypeBothChannels.checked =
+    hype.require_both_channels_when_available !== undefined
+      ? Boolean(hype.require_both_channels_when_available)
+      : true;
 
   // cs2
   dom.cfgCs2Enabled.checked = Boolean(cfg.cs2?.enabled);
@@ -1137,6 +1582,8 @@ function readConfigFromForm() {
           ? parsedBitrate
           : null,
       keyframe_interval_secs: parseIntOr(dom.cfgVideoKeyframe.value, 1, 1),
+      capture_mode: dom.cfgVideoCaptureMode.value === "game_window" ? "game_window" : "display",
+      monitor_index: parseIntOr(dom.cfgVideoMonitorIndex.value, 0, 0),
     },
     clipping: {
       pre_roll_secs: parseIntOr(dom.cfgClipPreroll.value, 10, 1),
@@ -1153,6 +1600,14 @@ function readConfigFromForm() {
       mic_track_enabled: Boolean(dom.cfgAudioMicEnabled.checked),
       mic_device_name: micVal ? micVal : null,
       track_bitrate_kbps: parseIntOr(dom.cfgAudioBitrate.value, 192, 96),
+      hype_detector: {
+        enabled: Boolean(dom.cfgHypeEnabled.checked),
+        sensitivity: ["low", "medium", "high"].includes(dom.cfgHypeSensitivity.value)
+          ? dom.cfgHypeSensitivity.value
+          : "medium",
+        cooldown_secs: Math.min(300, parseIntOr(dom.cfgHypeCooldown.value, 60, 15)),
+        require_both_channels_when_available: Boolean(dom.cfgHypeBothChannels.checked),
+      },
     },
     cs2: {
       enabled: Boolean(dom.cfgCs2Enabled.checked),
@@ -1236,19 +1691,33 @@ async function refreshSystemInfo() {
 async function refreshClipsOnly() {
   const clips = await invokeCmd("list_clips");
   state.clips = Array.isArray(clips) ? clips : [];
+  const validIds = new Set(state.clips.map((c) => c.id));
+  for (const id of Array.from(state.selectedClipIds)) {
+    if (!validIds.has(id)) state.selectedClipIds.delete(id);
+  }
   renderClipsList();
 }
 
 async function refreshAll() {
   try {
-    await Promise.all([refreshSystemInfo(), refreshClipsOnly(), loadSettings()]);
+    await Promise.all([
+      refreshSystemInfo(),
+      refreshClipsOnly(),
+      refreshStorageSummary(),
+      loadSettings(),
+    ]);
     if (!state.selectedClipId && state.clips.length > 0) {
       await selectClip(state.clips[0].id);
     } else if (state.selectedClipId) {
-      const stillExists = state.clips.some((c) => c.id === state.selectedClipId);
-      if (!stillExists) clearWorkspace();
+      const activeClip = state.clips.find((c) => c.id === state.selectedClipId);
+      if (!activeClip) {
+        clearWorkspace();
+      } else {
+        updateActiveClipHeader(activeClip);
+      }
     }
   } catch (err) {
+    renderStorageSummary();
     showToast("Bağlantı / Yükleme Hatası", err?.message || String(err), "error", 6500);
   }
 }
@@ -1278,7 +1747,16 @@ function bindEvents() {
     showToast("Yenilendi", `${state.clips.length} klip listelendi.`, "success", 2400);
   });
 
-  // Sidebar search & filters
+  // Sidebar search, filters, multi-select & favorites
+  dom.btnToggleMultiselect.addEventListener("click", () => {
+    state.multiSelectMode = !state.multiSelectMode;
+    if (!state.multiSelectMode) {
+      state.selectedClipIds.clear();
+      dom.bulkDeleteConfirmBox.classList.add("hidden");
+    }
+    renderClipsList();
+  });
+
   dom.clipSearch.addEventListener("input", () => {
     state.searchQuery = dom.clipSearch.value;
     renderClipsList();
@@ -1294,12 +1772,98 @@ function bindEvents() {
     renderClipsList();
   });
 
+  const toggleCardSelection = (clipId) => {
+    if (state.selectedClipIds.has(clipId)) {
+      state.selectedClipIds.delete(clipId);
+    } else {
+      state.selectedClipIds.add(clipId);
+    }
+    renderClipsList();
+  };
+
   dom.clipsList.addEventListener("click", (e) => {
+    const favBtn = e.target.closest('[data-action="toggle-favorite"]');
+    if (favBtn) {
+      e.stopPropagation();
+      const clipId = favBtn.dataset.clipId;
+      if (clipId) toggleClipFavorite(clipId);
+      return;
+    }
+
+    const checkbox = e.target.closest(".clip-select-checkbox");
+    if (checkbox) {
+      e.stopPropagation();
+      const clipId = checkbox.dataset.clipId;
+      if (clipId) toggleCardSelection(clipId);
+      return;
+    }
+
     const card = e.target.closest(".clip-card");
     if (!card) return;
     const clipId = card.dataset.clipId;
-    if (clipId && clipId !== state.selectedClipId) {
+    if (!clipId) return;
+
+    if (state.multiSelectMode) {
+      toggleCardSelection(clipId);
+    } else if (clipId !== state.selectedClipId) {
       selectClip(clipId);
+    }
+  });
+
+  dom.clipsList.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const card = e.target.closest(".clip-card");
+    if (!card || e.target !== card) return;
+    e.preventDefault();
+    const clipId = card.dataset.clipId;
+    if (!clipId) return;
+    if (state.multiSelectMode) {
+      toggleCardSelection(clipId);
+    } else if (clipId !== state.selectedClipId) {
+      selectClip(clipId);
+    }
+  });
+
+  dom.btnBulkSelectAll.addEventListener("click", () => {
+    const filtered = getFilteredClips();
+    if (filtered.length === 0) return;
+    const allSelected = filtered.every((c) => state.selectedClipIds.has(c.id));
+    if (allSelected) {
+      for (const c of filtered) state.selectedClipIds.delete(c.id);
+    } else {
+      for (const c of filtered) state.selectedClipIds.add(c.id);
+    }
+    renderClipsList();
+  });
+
+  dom.btnBulkDelete.addEventListener("click", () => {
+    const count = state.selectedClipIds.size;
+    if (count === 0) return;
+    dom.bulkDeleteConfirmText.textContent = `${count} klip kalıcı olarak silinsin mi?`;
+    dom.bulkDeleteConfirmBox.classList.remove("hidden");
+  });
+
+  dom.btnBulkDeleteCancel.addEventListener("click", () => {
+    dom.bulkDeleteConfirmBox.classList.add("hidden");
+  });
+
+  dom.btnBulkDeleteConfirm.addEventListener("click", handleBulkDeleteConfirmed);
+
+  // Active clip header favorite & inline rename
+  dom.btnActiveFavorite.addEventListener("click", () => {
+    if (state.selectedClipId) toggleClipFavorite(state.selectedClipId);
+  });
+
+  dom.btnRenameClip.addEventListener("click", openClipRename);
+  dom.btnRenameSave.addEventListener("click", saveClipRename);
+  dom.btnRenameCancel.addEventListener("click", closeClipRename);
+  dom.clipRenameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveClipRename();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeClipRename();
     }
   });
 
@@ -1495,7 +2059,8 @@ function bindEvents() {
   });
 
   // Export & Delete
-  dom.btnExportClip.addEventListener("click", handleExportClip);
+  dom.exportModeSelect.addEventListener("change", updateExportModeHint);
+  dom.btnExportClip.addEventListener("click", exportCurrentClip);
 
   dom.btnDeleteClip.addEventListener("click", () => {
     dom.btnDeleteClip.classList.add("hidden");
@@ -1580,7 +2145,7 @@ function bindEvents() {
     if (tag === "TEXTAREA" || tag === "SELECT") return;
 
     if (e.code === "Space") {
-      if (tag === "BUTTON") return;
+      if (tag === "BUTTON" || activeEl?.classList?.contains("clip-card")) return;
       e.preventDefault();
       togglePlayPause();
     } else if (e.key === "j" || e.key === "J") {
@@ -1608,6 +2173,7 @@ function bindEvents() {
 async function init() {
   buildEventCheckboxes(dom.cs2EventsGrid, CS2_EVENT_FIELDS, "cs2");
   buildEventCheckboxes(dom.lolEventsGrid, LOL_EVENT_FIELDS, "lol");
+  updateExportModeHint();
   bindEvents();
   await refreshAll();
 }

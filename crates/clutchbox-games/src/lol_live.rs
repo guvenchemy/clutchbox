@@ -1,4 +1,4 @@
-use clutchbox_core::events::{EventKind, GameEvent, GameKind};
+use clutchbox_core::events::{EventKind, GameContext, GameEvent, GameKind};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -13,7 +13,19 @@ pub struct LolAllGameData {
     pub active_player: Option<ActivePlayer>,
     #[serde(rename = "allPlayers", default)]
     pub all_players: Vec<LolPlayer>,
+    #[serde(rename = "gameData")]
+    pub game_data: Option<LolGameData>,
     pub events: Option<LolEventContainer>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LolGameData {
+    #[serde(rename = "gameTime")]
+    pub game_time: Option<f64>,
+    #[serde(rename = "mapName")]
+    pub map_name: Option<String>,
+    #[serde(rename = "gameMode")]
+    pub game_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -35,6 +47,8 @@ pub struct LolPlayer {
     #[serde(rename = "riotIdGameName")]
     pub riot_id_game_name: Option<String>,
     pub team: Option<String>,
+    #[serde(rename = "championName")]
+    pub champion_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -93,6 +107,14 @@ impl LolStateTracker {
 
         let player_aliases = collect_player_aliases(data.active_player.as_ref());
         let player_team = find_player_team(&player_aliases, &data.all_players);
+        let player_champion = find_player_champion(&player_aliases, &data.all_players);
+        let map_name = data
+            .game_data
+            .as_ref()
+            .and_then(|g| g.map_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(pretty_lol_map_name);
 
         // Detect new match reset if event IDs dropped back below our last seen ID.
         if let Some(max_id) = raw_events.iter().map(|e| e.event_id).max() {
@@ -140,6 +162,23 @@ impl LolStateTracker {
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("true"));
 
+            let event_secs = if ev.event_time.is_finite() && ev.event_time > 0.0 {
+                Some(ev.event_time)
+            } else {
+                data.game_data.as_ref().and_then(|g| g.game_time)
+            };
+            let ctx = GameContext {
+                map_name: map_name.clone(),
+                champion: player_champion.clone(),
+                weapon: None,
+                match_info: event_secs.and_then(format_lol_game_time),
+            };
+            let mut push_event = |kind: EventKind, detail: Option<String>| {
+                detected.push(
+                    GameEvent::new(GameKind::Lol, kind, now_ms, detail).with_context(ctx.clone()),
+                );
+            };
+
             match ev.event_name.as_str() {
                 "ChampionKill" => {
                     let victim_streak = ev
@@ -151,34 +190,23 @@ impl LolStateTracker {
 
                     if killer_is_me {
                         let victim = ev.victim_name.as_deref().unwrap_or("enemy");
-                        detected.push(GameEvent::new(
-                            GameKind::Lol,
-                            EventKind::LolKill,
-                            now_ms,
-                            Some(format!("Killed {victim}")),
-                        ));
+                        push_event(EventKind::LolKill, Some(format!("Killed {victim}")));
                         if victim_streak >= 2 {
-                            detected.push(GameEvent::new(
-                                GameKind::Lol,
+                            push_event(
                                 EventKind::LolShutdown,
-                                now_ms,
                                 Some(format!("Shutdown on {victim} ({victim_streak} streak)")),
-                            ));
+                            );
                         }
                     } else if assist_is_me {
-                        detected.push(GameEvent::new(
-                            GameKind::Lol,
+                        push_event(
                             EventKind::LolAssist,
-                            now_ms,
                             ev.victim_name.as_ref().map(|v| format!("Assist on {v}")),
-                        ));
+                        );
                     } else if victim_is_me {
-                        detected.push(GameEvent::new(
-                            GameKind::Lol,
+                        push_event(
                             EventKind::LolDeath,
-                            now_ms,
                             ev.killer_name.as_ref().map(|k| format!("Killed by {k}")),
-                        ));
+                        );
                     }
                 }
                 "Multikill" if killer_is_me => {
@@ -190,94 +218,44 @@ impl LolStateTracker {
                         _ => None,
                     };
                     if let Some(k) = kind {
-                        detected.push(GameEvent::new(GameKind::Lol, k, now_ms, None));
+                        push_event(k, None);
                     }
                 }
                 "FirstBlood" if recipient_is_me => {
-                    detected.push(GameEvent::new(
-                        GameKind::Lol,
-                        EventKind::LolFirstBlood,
-                        now_ms,
-                        Some("First Blood".into()),
-                    ));
+                    push_event(EventKind::LolFirstBlood, Some("First Blood".into()));
                 }
                 "Ace" => {
                     if let (Some(my_team), Some(acing_team)) =
                         (player_team.as_deref(), ev.acing_team.as_deref())
                     {
                         if my_team.eq_ignore_ascii_case(acing_team) {
-                            detected.push(GameEvent::new(
-                                GameKind::Lol,
-                                EventKind::LolAce,
-                                now_ms,
-                                Some("Team ACE".into()),
-                            ));
+                            push_event(EventKind::LolAce, Some("Team ACE".into()));
                         }
                     }
                 }
                 "DragonKill" if killer_is_me || assist_is_me => {
-                    detected.push(GameEvent::new(
-                        GameKind::Lol,
-                        EventKind::LolDragonKill,
-                        now_ms,
-                        None,
-                    ));
+                    push_event(EventKind::LolDragonKill, None);
                     if is_stolen {
-                        detected.push(GameEvent::new(
-                            GameKind::Lol,
-                            EventKind::LolDragonSteal,
-                            now_ms,
-                            Some("Dragon Steal".into()),
-                        ));
+                        push_event(EventKind::LolDragonSteal, Some("Dragon Steal".into()));
                     }
                 }
                 "BaronKill" if killer_is_me || assist_is_me => {
-                    detected.push(GameEvent::new(
-                        GameKind::Lol,
-                        EventKind::LolBaronKill,
-                        now_ms,
-                        None,
-                    ));
+                    push_event(EventKind::LolBaronKill, None);
                     if is_stolen {
-                        detected.push(GameEvent::new(
-                            GameKind::Lol,
-                            EventKind::LolBaronSteal,
-                            now_ms,
-                            Some("Baron Steal".into()),
-                        ));
+                        push_event(EventKind::LolBaronSteal, Some("Baron Steal".into()));
                     }
                 }
                 "HeraldKill" if killer_is_me || assist_is_me => {
-                    detected.push(GameEvent::new(
-                        GameKind::Lol,
-                        EventKind::LolHeraldKill,
-                        now_ms,
-                        None,
-                    ));
+                    push_event(EventKind::LolHeraldKill, None);
                 }
                 "HordeKill" if killer_is_me || assist_is_me => {
-                    detected.push(GameEvent::new(
-                        GameKind::Lol,
-                        EventKind::LolVoidgrubsKill,
-                        now_ms,
-                        None,
-                    ));
+                    push_event(EventKind::LolVoidgrubsKill, None);
                 }
                 "TurretKilled" if killer_is_me => {
-                    detected.push(GameEvent::new(
-                        GameKind::Lol,
-                        EventKind::LolTurretKill,
-                        now_ms,
-                        None,
-                    ));
+                    push_event(EventKind::LolTurretKill, None);
                 }
                 "InhibKilled" if killer_is_me => {
-                    detected.push(GameEvent::new(
-                        GameKind::Lol,
-                        EventKind::LolInhibitorKill,
-                        now_ms,
-                        None,
-                    ));
+                    push_event(EventKind::LolInhibitorKill, None);
                 }
                 _ => {}
             }
@@ -335,21 +313,48 @@ fn matches_alias(name: &str, aliases: &[String]) -> bool {
     aliases.iter().any(|a| a == &full || a == &base)
 }
 
-fn find_player_team(aliases: &[String], players: &[LolPlayer]) -> Option<String> {
-    for p in players {
-        let matched = [
+fn find_local_player<'a>(aliases: &[String], players: &'a [LolPlayer]) -> Option<&'a LolPlayer> {
+    players.iter().find(|p| {
+        [
             p.summoner_name.as_deref(),
             p.riot_id.as_deref(),
             p.riot_id_game_name.as_deref(),
         ]
         .into_iter()
         .flatten()
-        .any(|n| matches_alias(n, aliases));
-        if matched {
-            return p.team.clone();
-        }
+        .any(|n| matches_alias(n, aliases))
+    })
+}
+
+fn find_player_team(aliases: &[String], players: &[LolPlayer]) -> Option<String> {
+    find_local_player(aliases, players).and_then(|p| p.team.clone())
+}
+
+pub fn find_player_champion(aliases: &[String], players: &[LolPlayer]) -> Option<String> {
+    find_local_player(aliases, players)
+        .and_then(|p| p.champion_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn pretty_lol_map_name(raw: &str) -> String {
+    match raw.trim() {
+        "Map11" => "Summoner's Rift".into(),
+        "Map12" => "Howling Abyss (ARAM)".into(),
+        "Map30" => "Arena".into(),
+        other => other.to_string(),
     }
-    None
+}
+
+pub fn format_lol_game_time(secs: f64) -> Option<String> {
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    let total = secs.floor() as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    Some(format!("{mins:02}:{rem:02}"))
 }
 
 /// Polls Riot's official local Live Client Data API (`https://127.0.0.1:2999/liveclientdata/allgamedata`).
@@ -418,7 +423,9 @@ mod tests {
                 riot_id: Some("Chemy#TR1".into()),
                 riot_id_game_name: Some("Chemy".into()),
                 team: Some("ORDER".into()),
+                champion_name: None,
             }],
+            game_data: None,
             events: Some(LolEventContainer {
                 events: vec![
                     LolRawEvent {
@@ -444,6 +451,7 @@ mod tests {
         let next = LolAllGameData {
             active_player: seed.active_player,
             all_players: seed.all_players,
+            game_data: None,
             events: Some(LolEventContainer {
                 events: vec![
                     LolRawEvent {
@@ -478,5 +486,71 @@ mod tests {
         assert!(kinds.contains(&EventKind::LolDoubleKill));
         assert!(kinds.contains(&EventKind::LolBaronKill));
         assert!(kinds.contains(&EventKind::LolBaronSteal));
+    }
+
+    #[test]
+    fn attaches_game_context_with_map_champion_and_game_time() {
+        assert_eq!(pretty_lol_map_name("Map11"), "Summoner's Rift");
+        assert_eq!(pretty_lol_map_name("Map12"), "Howling Abyss (ARAM)");
+        assert_eq!(pretty_lol_map_name("Map30"), "Arena");
+        assert_eq!(format_lol_game_time(1125.0), Some("18:45".into()));
+        assert_eq!(format_lol_game_time(-1.0), None);
+        assert_eq!(format_lol_game_time(f64::NAN), None);
+
+        let mut tracker = LolStateTracker::new();
+
+        let seed = LolAllGameData {
+            active_player: Some(ActivePlayer {
+                summoner_name: Some("Chemy#TR1".into()),
+                riot_id: Some("Chemy#TR1".into()),
+                riot_id_game_name: Some("Chemy".into()),
+            }),
+            all_players: vec![LolPlayer {
+                summoner_name: Some("Chemy#TR1".into()),
+                riot_id: Some("Chemy#TR1".into()),
+                riot_id_game_name: Some("Chemy".into()),
+                team: Some("ORDER".into()),
+                champion_name: Some("Yasuo".into()),
+            }],
+            game_data: Some(LolGameData {
+                game_time: Some(1120.0),
+                map_name: Some("Map11".into()),
+                game_mode: Some("CLASSIC".into()),
+            }),
+            events: Some(LolEventContainer { events: vec![] }),
+        };
+        assert!(tracker.process(&seed, 1_000).is_empty());
+
+        let next = LolAllGameData {
+            active_player: seed.active_player,
+            all_players: seed.all_players,
+            game_data: seed.game_data,
+            events: Some(LolEventContainer {
+                events: vec![LolRawEvent {
+                    event_id: 10,
+                    event_name: "ChampionKill".into(),
+                    event_time: 1125.0,
+                    killer_name: Some("Chemy".into()),
+                    victim_name: Some("EnemyZed".into()),
+                    ..Default::default()
+                }],
+            }),
+        };
+
+        let evs = tracker.process(&next, 5_000);
+        let kill = evs
+            .iter()
+            .find(|e| e.kind == EventKind::LolKill)
+            .expect("expected LolKill event");
+
+        assert_eq!(
+            kill.context,
+            Some(GameContext {
+                map_name: Some("Summoner's Rift".into()),
+                champion: Some("Yasuo".into()),
+                weapon: None,
+                match_info: Some("18:45".into()),
+            })
+        );
     }
 }

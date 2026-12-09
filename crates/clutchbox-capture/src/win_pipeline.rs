@@ -1,17 +1,25 @@
 use crate::annexb::contains_h264_idr;
 use crate::scaling::{compute_scaling_rects, PixelRect};
-use crate::{CaptureCounters, CaptureHandle, CaptureInfo, CaptureOptions};
+use crate::{CaptureCounters, CaptureHandle, CaptureInfo, CaptureOptions, MonitorInfo};
 use anyhow::{anyhow, bail, Context, Result};
-use clutchbox_core::config::ScalingMode;
+use clutchbox_core::config::{CaptureSourceMode, ScalingMode};
+use clutchbox_core::events::GameKind;
 use clutchbox_core::ring_buffer::{RamRingBuffer, VideoPacket};
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
+use std::mem::{size_of, ManuallyDrop};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows::core::{Interface, GUID, HRESULT, PWSTR, VARIANT};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{CloseHandle, BOOL, HMODULE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -32,8 +40,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIAdapter, IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample,
@@ -50,8 +59,17 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_SUBTYPE, MFSTARTUP_NOSOCKET, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
 };
-use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
 };
 
 const NV12_POOL_SIZE: usize = 4;
@@ -69,6 +87,42 @@ const CODECAPI_MEAN_BITRATE: GUID = GUID::from_u128(0xf7222374_2144_4815_b550_a3
 const CODECAPI_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
 const CODECAPI_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
 
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    let mut monitors = Vec::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return monitors;
+        };
+        let Ok(adapter) = factory.EnumAdapters(0) else {
+            return monitors;
+        };
+        let mut i = 0u32;
+        while let Ok(output) = adapter.EnumOutputs(i) {
+            if let Ok(desc) = output.GetDesc() {
+                let end = desc
+                    .DeviceName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.DeviceName.len());
+                let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                let coords = desc.DesktopCoordinates;
+                let width = (coords.right - coords.left).max(0) as u32;
+                let height = (coords.bottom - coords.top).max(0) as u32;
+                let is_primary = coords.left == 0 && coords.top == 0;
+                monitors.push(MonitorInfo {
+                    index: i,
+                    name,
+                    width,
+                    height,
+                    is_primary,
+                });
+            }
+            i += 1;
+        }
+    }
+    monitors
+}
+
 pub fn start(
     options: CaptureOptions,
     ring_buffer: Arc<Mutex<RamRingBuffer>>,
@@ -84,13 +138,13 @@ pub fn start(
     let join_handle = std::thread::Builder::new()
         .name("clutchbox-capture".into())
         .spawn(move || {
-            let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+            let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
             let mf_ok = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok() };
 
             if !mf_ok {
                 let _ = init_tx.send(Err(anyhow!("MFStartup failed")));
-                if com_ok {
-                    unsafe { CoUninitialize() };
+                if ro_ok {
+                    unsafe { RoUninitialize() };
                 }
                 return;
             }
@@ -115,8 +169,8 @@ pub fn start(
 
             unsafe {
                 let _ = MFShutdown();
-                if com_ok {
-                    CoUninitialize();
+                if ro_ok {
+                    RoUninitialize();
                 }
             }
         })
@@ -614,12 +668,252 @@ impl MfH264Encoder {
     }
 }
 
+struct WgcWindowCapturer {
+    hwnd: HWND,
+    winrt_device: IDirect3DDevice,
+    _item: GraphicsCaptureItem,
+    frame_pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    last_size: SizeInt32,
+}
+
+impl WgcWindowCapturer {
+    unsafe fn try_init(dxgi_device: &IDXGIDevice, game: GameKind) -> Result<Self> {
+        let exe_name = match game {
+            GameKind::Cs2 => "cs2.exe",
+            GameKind::Lol => "League of Legends.exe",
+        };
+        let hwnd = find_game_window(exe_name)?;
+
+        let inspectable = CreateDirect3D11DeviceFromDXGIDevice(dxgi_device)
+            .context("CreateDirect3D11DeviceFromDXGIDevice failed")?;
+        let winrt_device: IDirect3DDevice = inspectable
+            .cast()
+            .context("failed to cast WinRT IDirect3DDevice")?;
+
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .context("IGraphicsCaptureItemInterop factory failed")?;
+        let item: GraphicsCaptureItem = interop
+            .CreateForWindow(hwnd)
+            .context("IGraphicsCaptureItemInterop::CreateForWindow failed")?;
+
+        let item_size = item.Size().context("GraphicsCaptureItem::Size failed")?;
+        let init_size = SizeInt32 {
+            Width: item_size.Width.max(1),
+            Height: item_size.Height.max(1),
+        };
+
+        let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            init_size,
+        )
+        .context("Direct3D11CaptureFramePool::CreateFreeThreaded failed")?;
+
+        let session = frame_pool
+            .CreateCaptureSession(&item)
+            .context("Direct3D11CaptureFramePool::CreateCaptureSession failed")?;
+
+        let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetIsCursorCaptureEnabled(true);
+        session
+            .StartCapture()
+            .context("GraphicsCaptureSession::StartCapture failed")?;
+
+        Ok(Self {
+            hwnd,
+            winrt_device,
+            _item: item,
+            frame_pool,
+            session,
+            last_size: init_size,
+        })
+    }
+}
+
+impl Drop for WgcWindowCapturer {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.frame_pool.Close();
+    }
+}
+
+struct WindowSearch {
+    pids: HashSet<u32>,
+    best_hwnd: Option<HWND>,
+    best_area: i64,
+}
+
+unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = &mut *(lparam.0 as *mut WindowSearch);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if !search.pids.contains(&pid) {
+        return BOOL(1);
+    }
+
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_ok() {
+        let w = i64::from(rect.right - rect.left);
+        let h = i64::from(rect.bottom - rect.top);
+        if w >= 200 && h >= 200 {
+            let area = w * h;
+            if area > search.best_area {
+                search.best_area = area;
+                search.best_hwnd = Some(hwnd);
+            }
+        }
+    }
+
+    BOOL(1)
+}
+
+unsafe fn find_game_window(target_exe: &str) -> Result<HWND> {
+    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        .context("CreateToolhelp32Snapshot failed")?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    let mut pids = HashSet::new();
+    if Process32FirstW(snap, &mut entry).is_ok() {
+        loop {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            if exe.eq_ignore_ascii_case(target_exe) {
+                pids.insert(entry.th32ProcessID);
+            }
+            if Process32NextW(snap, &mut entry).is_err() {
+                break;
+            }
+        }
+    }
+    let _ = CloseHandle(snap);
+
+    if pids.is_empty() {
+        bail!("target process '{target_exe}' not running");
+    }
+
+    let mut search = WindowSearch {
+        pids,
+        best_hwnd: None,
+        best_area: 0,
+    };
+    let _ = EnumWindows(
+        Some(enum_window_proc),
+        LPARAM((&mut search as *mut WindowSearch) as isize),
+    );
+
+    search
+        .best_hwnd
+        .ok_or_else(|| anyhow!("no visible top-level window found for '{target_exe}'"))
+}
+
+unsafe fn create_d3d11_and_duplication(
+    options: &CaptureOptions,
+) -> Result<(
+    ID3D11Device,
+    ID3D11DeviceContext,
+    IDXGIDevice,
+    IDXGIOutput1,
+    Option<IDXGIOutputDuplication>,
+    u32,
+    u32,
+)> {
+    let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let mut device_opt: Option<ID3D11Device> = None;
+    let mut context_opt: Option<ID3D11DeviceContext> = None;
+
+    D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        HMODULE::default(),
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        Some(&feature_levels),
+        D3D11_SDK_VERSION,
+        Some(&mut device_opt),
+        None,
+        Some(&mut context_opt),
+    )
+    .context("D3D11CreateDevice failed")?;
+
+    let device = device_opt.ok_or_else(|| anyhow!("D3D11CreateDevice returned no device"))?;
+    let context = context_opt.ok_or_else(|| anyhow!("D3D11CreateDevice returned no context"))?;
+
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        let _ = mt.SetMultithreadProtected(true);
+    }
+
+    let dxgi_device: IDXGIDevice = device.cast()?;
+    let adapter: IDXGIAdapter = dxgi_device.GetAdapter()?;
+    let output: IDXGIOutput = match adapter.EnumOutputs(options.monitor_index) {
+        Ok(out) => out,
+        Err(err) => {
+            if options.monitor_index != 0 {
+                warn!(
+                    monitor_index = options.monitor_index,
+                    ?err,
+                    "Configured DXGI monitor_index out of range; falling back to monitor 0"
+                );
+                adapter
+                    .EnumOutputs(0)
+                    .context("failed to open fallback DXGI monitor #0")?
+            } else {
+                return Err(err).context("failed to open DXGI monitor #0");
+            }
+        }
+    };
+    let output1: IDXGIOutput1 = output.cast()?;
+
+    let out_desc = output1.GetDesc().ok();
+    let fallback_w = out_desc
+        .map(|d| (d.DesktopCoordinates.right - d.DesktopCoordinates.left).max(1) as u32)
+        .unwrap_or(options.width.max(1));
+    let fallback_h = out_desc
+        .map(|d| (d.DesktopCoordinates.bottom - d.DesktopCoordinates.top).max(1) as u32)
+        .unwrap_or(options.height.max(1));
+
+    let prefer_wgc =
+        options.capture_mode == CaptureSourceMode::GameWindow && options.target_game.is_some();
+
+    let (dupl, src_w, src_h) = match output1.DuplicateOutput(&device) {
+        Ok(dupl) => {
+            let dupl_desc = dupl.GetDesc();
+            (
+                Some(dupl),
+                dupl_desc.ModeDesc.Width.max(1),
+                dupl_desc.ModeDesc.Height.max(1),
+            )
+        }
+        Err(err) if prefer_wgc => {
+            debug!(?err, "DuplicateOutput failed while WGC mode is preferred");
+            (None, fallback_w, fallback_h)
+        }
+        Err(err) => {
+            return Err(err).context("IDXGIOutput1::DuplicateOutput failed");
+        }
+    };
+
+    Ok((device, context, dxgi_device, output1, dupl, src_w, src_h))
+}
+
 struct Pipeline {
     device: ID3D11Device,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     output1: IDXGIOutput1,
     dupl: Option<IDXGIOutputDuplication>,
+    wgc: Option<WgcWindowCapturer>,
     scaler: VideoScaler,
     encoder: MfH264Encoder,
     info: CaptureInfo,
@@ -628,30 +922,8 @@ struct Pipeline {
 impl Pipeline {
     fn init(options: &CaptureOptions) -> Result<Self> {
         unsafe {
-            let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-            let mut device_opt: Option<ID3D11Device> = None;
-            let mut context_opt: Option<ID3D11DeviceContext> = None;
-
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device_opt),
-                None,
-                Some(&mut context_opt),
-            )
-            .context("D3D11CreateDevice failed")?;
-
-            let device = device_opt.ok_or_else(|| anyhow!("D3D11CreateDevice returned no device"))?;
-            let context =
-                context_opt.ok_or_else(|| anyhow!("D3D11CreateDevice returned no context"))?;
-
-            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-                let _ = mt.SetMultithreadProtected(true);
-            }
+            let (device, context, dxgi_device, output1, dupl, dxgi_w, dxgi_h) =
+                create_d3d11_and_duplication(options)?;
 
             let video_device: ID3D11VideoDevice = device
                 .cast()
@@ -660,20 +932,40 @@ impl Pipeline {
                 .cast()
                 .context("GPU driver does not expose ID3D11VideoContext")?;
 
-            let dxgi_device: IDXGIDevice = device.cast()?;
-            let adapter: IDXGIAdapter = dxgi_device.GetAdapter()?;
-            let output: IDXGIOutput = adapter
-                .EnumOutputs(options.monitor_index)
-                .with_context(|| format!("failed to open DXGI monitor #{}", options.monitor_index))?;
-            let output1: IDXGIOutput1 = output.cast()?;
+            let wgc = match (options.capture_mode, options.target_game) {
+                (CaptureSourceMode::GameWindow, Some(game)) => {
+                    match WgcWindowCapturer::try_init(&dxgi_device, game) {
+                        Ok(cap) => {
+                            info!(
+                                ?game,
+                                width = cap.last_size.Width,
+                                height = cap.last_size.Height,
+                                "WGC game-window capture active (Alt-Tab desktop hidden)"
+                            );
+                            Some(cap)
+                        }
+                        Err(err) => {
+                            warn!(
+                                ?game,
+                                ?err,
+                                "WGC game-window capture unavailable; falling back to DXGI Desktop Duplication"
+                            );
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
 
-            let dupl = output1
-                .DuplicateOutput(&device)
-                .context("IDXGIOutput1::DuplicateOutput failed")?;
+            if wgc.is_none() && dupl.is_none() {
+                bail!("neither WGC window capture nor DXGI Desktop Duplication could be initialized");
+            }
 
-            let dupl_desc = dupl.GetDesc();
-            let src_w = dupl_desc.ModeDesc.Width.max(1);
-            let src_h = dupl_desc.ModeDesc.Height.max(1);
+            let (src_w, src_h) = if let Some(ref w) = wgc {
+                (w.last_size.Width.max(1) as u32, w.last_size.Height.max(1) as u32)
+            } else {
+                (dxgi_w, dxgi_h)
+            };
 
             let scaler = VideoScaler::new(
                 &device,
@@ -695,7 +987,8 @@ impl Pipeline {
                 video_device,
                 video_context,
                 output1,
-                dupl: Some(dupl),
+                dupl,
+                wgc,
                 scaler,
                 encoder,
                 info,
@@ -771,6 +1064,72 @@ impl Pipeline {
         slot: usize,
         frame_idx: u32,
     ) -> Result<Option<usize>> {
+        if let Some(wgc) = self.wgc.as_mut() {
+            let mut win_rect = RECT::default();
+            if GetWindowRect(wgc.hwnd, &mut win_rect).is_err() {
+                warn!("Captured game window closed; falling back to DXGI Desktop Duplication");
+                self.wgc = None;
+                if self.dupl.is_none() {
+                    self.recover_duplication(options);
+                }
+            } else {
+                match wgc.frame_pool.TryGetNextFrame() {
+                    Ok(frame) => {
+                        let res = (|| -> Result<Option<usize>> {
+                            let content_size = frame.ContentSize()?;
+                            if content_size.Width > 0
+                                && content_size.Height > 0
+                                && (content_size.Width != wgc.last_size.Width
+                                    || content_size.Height != wgc.last_size.Height)
+                            {
+                                let _ = wgc.frame_pool.Recreate(
+                                    &wgc.winrt_device,
+                                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                    2,
+                                    content_size,
+                                );
+                                wgc.last_size = content_size;
+                            }
+
+                            let surface = frame.Surface()?;
+                            let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+                            let tex: ID3D11Texture2D = access.GetInterface()?;
+                            let mut desc = D3D11_TEXTURE2D_DESC::default();
+                            tex.GetDesc(&mut desc);
+                            if desc.Width != self.scaler.src_w || desc.Height != self.scaler.src_h
+                            {
+                                self.scaler = VideoScaler::new(
+                                    &self.device,
+                                    &self.video_device,
+                                    &self.video_context,
+                                    desc.Width.max(1),
+                                    desc.Height.max(1),
+                                    options.width,
+                                    options.height,
+                                    options.fps,
+                                    options.scaling,
+                                )?;
+                            }
+
+                            self.scaler.blit_to_slot(
+                                &self.video_device,
+                                &self.video_context,
+                                &tex,
+                                slot,
+                                frame_idx,
+                            )?;
+                            Ok(Some(slot))
+                        })();
+                        let _ = frame.Close();
+                        return res;
+                    }
+                    Err(_) => {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
         let Some(dupl) = self.dupl.as_ref() else {
             bail!("duplication not initialized");
         };

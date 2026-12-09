@@ -13,7 +13,7 @@ use clutchbox_capture::{start_capture_session, CaptureHandle, CaptureOptions};
 use clutchbox_core::chainer::{CompletedClipRequest, EventChainer};
 use clutchbox_core::clip_meta::{ClipMarker, ClipMetadata};
 use clutchbox_core::config::{AppConfig, ScalingMode};
-use clutchbox_core::events::{EventKind, GameEvent, GameKind};
+use clutchbox_core::events::{EventKind, GameContext, GameEvent, GameKind};
 use clutchbox_core::ring_buffer::RamRingBuffer;
 use clutchbox_core::steam_gsi;
 use clutchbox_games::{cs2_gsi, lol_live};
@@ -226,10 +226,11 @@ async fn main() -> Result<()> {
 
     let mut active_session: Option<ActiveSession> = None;
     let mut chainer = EventChainer::new();
+    let mut latest_game_ctx: Option<GameContext> = None;
 
     if !cli.listen_events {
         if let Some(forced) = cli.force_game.map(GameKind::from) {
-            active_session = start_game_session(forced, &config, &ring_buffer, clock_start);
+            active_session = start_game_session(forced, &config, &ring_buffer, clock_start, &ev_tx);
         }
     }
     update_tray_status(tray_handle.as_ref(), active_session.as_ref());
@@ -248,6 +249,9 @@ async fn main() -> Result<()> {
             maybe_ev = ev_rx.recv() => {
                 let Some(ev) = maybe_ev else { break };
                 let enabled = ev.kind.is_enabled(&config);
+                if ev.context.is_some() {
+                    latest_game_ctx = ev.context.clone();
+                }
                 info!(
                     game = ev.game.folder_name(),
                     event = ev.kind.label(),
@@ -256,7 +260,7 @@ async fn main() -> Result<()> {
                     "Game event received"
                 );
                 if let Some(completed) = chainer.on_event(ev, &config) {
-                    handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref());
+                    handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
                 }
             }
             Some(()) = hk_rx.recv() => {
@@ -264,7 +268,7 @@ async fn main() -> Result<()> {
                 let now_ms = clock_start.elapsed().as_millis() as u64;
                 info!(game = target_game.folder_name(), secs = config.clipping.manual_replay_secs, "Manual Instant Replay hotkey triggered");
                 let completed = chainer.trigger_manual_replay(target_game, now_ms, &config.clipping);
-                handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref());
+                handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
             }
             Some(action) = tray_rx.recv() => {
                 match action {
@@ -272,7 +276,7 @@ async fn main() -> Result<()> {
                         let target_game = active_session.as_ref().map(|s| s.game).unwrap_or(GameKind::Cs2);
                         let now_ms = clock_start.elapsed().as_millis() as u64;
                         let completed = chainer.trigger_manual_replay(target_game, now_ms, &config.clipping);
-                        handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref());
+                        handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
                     }
                     TrayAction::OpenClipsDir => {
                         let _ = std::fs::create_dir_all(&config.general.clips_dir);
@@ -302,7 +306,7 @@ async fn main() -> Result<()> {
             _ = tick.tick() => {
                 let now_ms = clock_start.elapsed().as_millis() as u64;
                 if let Some(completed) = chainer.tick(now_ms) {
-                    handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref());
+                    handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
                 }
             }
             _ = proc_tick.tick(), if !cli.listen_events && cli.force_game.is_none() => {
@@ -312,14 +316,15 @@ async fn main() -> Result<()> {
                     if let Some(session) = active_session.take() {
                         let now_ms = clock_start.elapsed().as_millis() as u64;
                         if let Some(completed) = chainer.flush(now_ms) {
-                            handle_completed_clip(&completed, &config, &ring_buffer, Some(&session));
+                            handle_completed_clip(&completed, &config, &ring_buffer, Some(&session), latest_game_ctx.as_ref());
                         }
                         session.stop();
                         ring_buffer.lock().expect("ring lock").clear();
+                        latest_game_ctx = None;
                         info!("Game exited: video+audio capture stopped and RAM ring buffer released");
                     }
                     if let Some(game) = detected {
-                        active_session = start_game_session(game, &config, &ring_buffer, clock_start);
+                        active_session = start_game_session(game, &config, &ring_buffer, clock_start, &ev_tx);
                     }
                     update_tray_status(tray_handle.as_ref(), active_session.as_ref());
                 }
@@ -345,7 +350,7 @@ async fn main() -> Result<()> {
                                 if let Some(session) = active_session.take() {
                                     let now_ms = clock_start.elapsed().as_millis() as u64;
                                     if let Some(completed) = chainer.flush(now_ms) {
-                                        handle_completed_clip(&completed, &config, &ring_buffer, Some(&session));
+                                        handle_completed_clip(&completed, &config, &ring_buffer, Some(&session), latest_game_ctx.as_ref());
                                     }
                                     let game = session.game;
                                     session.stop();
@@ -354,7 +359,7 @@ async fn main() -> Result<()> {
                                         config.clipping.required_buffer_secs(),
                                         calc_max_bytes(&config),
                                     );
-                                    active_session = start_game_session(game, &config, &ring_buffer, clock_start);
+                                    active_session = start_game_session(game, &config, &ring_buffer, clock_start, &ev_tx);
                                     update_tray_status(tray_handle.as_ref(), active_session.as_ref());
                                 } else {
                                     config = new_cfg;
@@ -387,7 +392,7 @@ async fn main() -> Result<()> {
     // Clean teardown on exit
     let now_ms = clock_start.elapsed().as_millis() as u64;
     if let Some(completed) = chainer.flush(now_ms) {
-        handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref());
+        handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
     }
     if let Some(session) = active_session.take() {
         session.stop();
@@ -461,12 +466,13 @@ fn start_game_session(
     config: &AppConfig,
     ring_buffer: &Arc<Mutex<RamRingBuffer>>,
     clock_start: Instant,
+    ev_tx: &mpsc::Sender<GameEvent>,
 ) -> Option<ActiveSession> {
     let scaling = match game {
         GameKind::Cs2 => config.cs2.scaling,
         GameKind::Lol => config.lol.scaling,
     };
-    let opts = CaptureOptions::from_config(config, scaling);
+    let opts = CaptureOptions::from_config(config, scaling, Some(game));
     match start_capture_session(opts, Arc::clone(ring_buffer), clock_start) {
         Ok(video) => {
             let audio = start_audio_capture(
@@ -474,13 +480,17 @@ fn start_game_session(
                 Some(game),
                 Arc::clone(ring_buffer),
                 clock_start,
+                Some(ev_tx.clone()),
             );
             info!(
                 game = game.display_name(),
                 encoder = %video.info.encoder_name,
                 hw = video.info.hardware_accelerated,
                 scaling = scaling.label(),
+                capture_mode = config.video.capture_mode.label(),
+                monitor = config.video.monitor_index,
                 audio_tracks = audio.active_tracks.len(),
+                hype_detector = config.audio.hype_detector.enabled,
                 "Active GPU + multi-track audio capture started"
             );
             Some(ActiveSession { game, video, audio })
@@ -497,6 +507,7 @@ fn handle_completed_clip(
     config: &AppConfig,
     ring_buffer: &Arc<Mutex<RamRingBuffer>>,
     session: Option<&ActiveSession>,
+    fallback_ctx: Option<&GameContext>,
 ) {
     let marker_summary: Vec<String> = clip
         .markers
@@ -554,6 +565,28 @@ fn handle_completed_clip(
         codec,
         audio_tracks,
         markers: clip.markers.clone(),
+        title: None,
+        favorite: false,
+        map_name: clip
+            .map_name
+            .clone()
+            .or_else(|| fallback_ctx.and_then(|c| c.map_name.clone())),
+        champion: clip
+            .champion
+            .clone()
+            .or_else(|| fallback_ctx.and_then(|c| c.champion.clone())),
+        weapons: if !clip.weapons.is_empty() {
+            clip.weapons.clone()
+        } else {
+            fallback_ctx
+                .and_then(|c| c.weapon.clone())
+                .into_iter()
+                .collect()
+        },
+        match_info: clip
+            .match_info
+            .clone()
+            .or_else(|| fallback_ctx.and_then(|c| c.match_info.clone())),
     };
 
     let out_path = config
@@ -600,9 +633,9 @@ async fn run_record_test(config: &AppConfig, secs: u64, scaling: ScalingMode) ->
     let ring_buffer = Arc::new(Mutex::new(RamRingBuffer::new(secs as u32 + 10, max_bytes)));
     let clock_start = Instant::now();
 
-    let opts = CaptureOptions::from_config(config, scaling);
+    let opts = CaptureOptions::from_config(config, scaling, None);
     let video = start_capture_session(opts, Arc::clone(&ring_buffer), clock_start)?;
-    let audio = start_audio_capture(&config.audio, None, Arc::clone(&ring_buffer), clock_start);
+    let audio = start_audio_capture(&config.audio, None, Arc::clone(&ring_buffer), clock_start, None);
 
     println!("=== ClutchBox Stage 3 Record Test ===");
     println!(
@@ -671,6 +704,12 @@ async fn run_record_test(config: &AppConfig, secs: u64, scaling: ScalingMode) ->
                     label: "Record Test".into(),
                     detail: Some(scaling.label().into()),
                 }],
+                title: None,
+                favorite: false,
+                map_name: None,
+                champion: None,
+                weapons: Vec::new(),
+                match_info: None,
             };
             let audio_bps = config.audio.track_bitrate_kbps.saturating_mul(1000);
             let (mp4_file, json_file) =
@@ -721,6 +760,8 @@ fn capture_settings_changed(old: &AppConfig, new: &AppConfig) -> bool {
         || old.video.codec != new.video.codec
         || old.video.bitrate_mbps_override != new.video.bitrate_mbps_override
         || old.video.keyframe_interval_secs != new.video.keyframe_interval_secs
+        || old.video.capture_mode != new.video.capture_mode
+        || old.video.monitor_index != new.video.monitor_index
         || old.audio != new.audio
         || old.cs2.scaling != new.cs2.scaling
         || old.lol.scaling != new.lol.scaling
@@ -734,7 +775,7 @@ fn buffer_budget_changed(old: &AppConfig, new: &AppConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clutchbox_core::config::VideoPreset;
+    use clutchbox_core::config::{CaptureSourceMode, VideoPreset};
 
     #[test]
     fn capture_settings_changed_tracks_encoder_audio_and_scaling() {
@@ -745,9 +786,21 @@ mod tests {
         video_changed.video.preset = VideoPreset::P1440F60;
         assert!(capture_settings_changed(&base, &video_changed));
 
+        let mut capture_mode_changed = base.clone();
+        capture_mode_changed.video.capture_mode = CaptureSourceMode::GameWindow;
+        assert!(capture_settings_changed(&base, &capture_mode_changed));
+
+        let mut monitor_changed = base.clone();
+        monitor_changed.video.monitor_index = 1;
+        assert!(capture_settings_changed(&base, &monitor_changed));
+
         let mut audio_changed = base.clone();
         audio_changed.audio.mic_track_enabled = false;
         assert!(capture_settings_changed(&base, &audio_changed));
+
+        let mut hype_changed = base.clone();
+        hype_changed.audio.hype_detector.enabled = !base.audio.hype_detector.enabled;
+        assert!(capture_settings_changed(&base, &hype_changed));
 
         let mut cs2_scaling_changed = base.clone();
         cs2_scaling_changed.cs2.scaling = ScalingMode::FitLetterbox;

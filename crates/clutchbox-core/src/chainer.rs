@@ -11,6 +11,10 @@ pub struct CompletedClipRequest {
     pub created_at: DateTime<Utc>,
     pub primary_tag: String,
     pub markers: Vec<ClipMarker>,
+    pub map_name: Option<String>,
+    pub champion: Option<String>,
+    pub weapons: Vec<String>,
+    pub match_info: Option<String>,
 }
 
 impl CompletedClipRequest {
@@ -43,6 +47,30 @@ impl ActiveWindow {
             .map(|e| e.kind.slug())
             .unwrap_or("clip");
 
+        let mut map_name: Option<String> = None;
+        let mut champion: Option<String> = None;
+        let mut weapons: Vec<String> = Vec::new();
+        let mut match_info: Option<String> = None;
+
+        for ev in &self.events {
+            if let Some(ctx) = &ev.context {
+                if map_name.is_none() {
+                    map_name = ctx.map_name.clone();
+                }
+                if champion.is_none() {
+                    champion = ctx.champion.clone();
+                }
+                if let Some(w) = &ctx.weapon {
+                    if !w.is_empty() && !weapons.iter().any(|existing| existing.eq_ignore_ascii_case(w)) {
+                        weapons.push(w.clone());
+                    }
+                }
+                if ctx.match_info.is_some() {
+                    match_info = ctx.match_info.clone();
+                }
+            }
+        }
+
         let markers = self
             .events
             .into_iter()
@@ -61,6 +89,10 @@ impl ActiveWindow {
             created_at: self.created_at,
             primary_tag: primary_event.to_string(),
             markers,
+            map_name,
+            champion,
+            weapons,
+            match_info,
         }
     }
 }
@@ -158,6 +190,10 @@ impl EventChainer {
                 label: EventKind::ManualReplay.label().to_string(),
                 detail: Some(format!("Manual {}s replay", clipping.manual_replay_secs)),
             }],
+            map_name: None,
+            champion: None,
+            weapons: Vec::new(),
+            match_info: None,
         }
     }
 

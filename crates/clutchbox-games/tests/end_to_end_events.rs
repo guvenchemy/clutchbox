@@ -38,7 +38,7 @@ async fn cs2_gsi_http_to_chainer_to_ring_buffer_snapshot() {
     let seed = serde_json::json!({
         "auth": { "token": "test_token_123" },
         "provider": { "steamid": "76561198000000001" },
-        "map": { "name": "de_inferno", "round": 4 },
+        "map": { "name": "de_inferno", "round": 4, "team_ct": { "score": 11 }, "team_t": { "score": 9 } },
         "round": { "phase": "live" },
         "player": {
             "steamid": "76561198000000001",
@@ -53,7 +53,7 @@ async fn cs2_gsi_http_to_chainer_to_ring_buffer_snapshot() {
     let k1 = serde_json::json!({
         "auth": { "token": "test_token_123" },
         "provider": { "steamid": "76561198000000001" },
-        "map": { "name": "de_inferno", "round": 4 },
+        "map": { "name": "de_inferno", "round": 4, "team_ct": { "score": 11 }, "team_t": { "score": 9 } },
         "round": { "phase": "live" },
         "player": {
             "steamid": "76561198000000001",
@@ -68,7 +68,7 @@ async fn cs2_gsi_http_to_chainer_to_ring_buffer_snapshot() {
     let k2 = serde_json::json!({
         "auth": { "token": "test_token_123" },
         "provider": { "steamid": "76561198000000001" },
-        "map": { "name": "de_inferno", "round": 4 },
+        "map": { "name": "de_inferno", "round": 4, "team_ct": { "score": 11 }, "team_t": { "score": 9 } },
         "round": { "phase": "live" },
         "player": {
             "steamid": "76561198000000001",
@@ -98,6 +98,9 @@ async fn cs2_gsi_http_to_chainer_to_ring_buffer_snapshot() {
     let now_ms = clock_start.elapsed().as_millis() as u64 + 2_000;
     let clip = chainer.tick(now_ms).expect("chained clip should finalize");
     assert_eq!(clip.primary_tag, "2k");
+    assert_eq!(clip.map_name.as_deref(), Some("Inferno"));
+    assert_eq!(clip.weapons, vec!["AK-47".to_string()]);
+    assert_eq!(clip.match_info.as_deref(), Some("11-9"));
 
     // Verify ring buffer can slice around that clip cleanly
     let mut ring = RamRingBuffer::new(30, 8 * 1024 * 1024);

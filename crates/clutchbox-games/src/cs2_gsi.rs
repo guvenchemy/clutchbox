@@ -4,7 +4,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use clutchbox_core::events::{EventKind, GameEvent, GameKind};
+use clutchbox_core::events::{EventKind, GameContext, GameEvent, GameKind};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -35,6 +35,13 @@ pub struct AuthInfo {
 pub struct MapInfo {
     pub name: Option<String>,
     pub round: Option<u32>,
+    pub team_ct: Option<TeamScore>,
+    pub team_t: Option<TeamScore>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct TeamScore {
+    pub score: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -99,25 +106,37 @@ impl Cs2StateTracker {
     pub fn process(&mut self, payload: &Cs2GsiPayload, now_ms: u64) -> Vec<GameEvent> {
         let mut events = Vec::new();
 
+        let provider_id = payload.provider.as_ref().and_then(|p| p.steamid.as_deref());
+        let player_id = payload.player.as_ref().and_then(|p| p.steamid.as_deref());
+        let is_local_player = !matches!((provider_id, player_id), (Some(prov), Some(pl)) if prov != pl);
+
+        let ctx = build_cs2_context(payload, self.last_map.as_deref(), is_local_player);
+
         // Track round bomb transitions regardless of whether local player is alive.
         let current_bomb = payload.round.as_ref().and_then(|r| r.bomb.clone());
         if self.initialized && current_bomb != self.last_bomb_state {
             match current_bomb.as_deref() {
                 Some("planted") => {
-                    events.push(GameEvent::new(
-                        GameKind::Cs2,
-                        EventKind::Cs2BombPlanted,
-                        now_ms,
-                        Some("Bomb planted".into()),
-                    ));
+                    events.push(
+                        GameEvent::new(
+                            GameKind::Cs2,
+                            EventKind::Cs2BombPlanted,
+                            now_ms,
+                            Some("Bomb planted".into()),
+                        )
+                        .with_context(ctx.clone()),
+                    );
                 }
                 Some("defused") => {
-                    events.push(GameEvent::new(
-                        GameKind::Cs2,
-                        EventKind::Cs2BombDefused,
-                        now_ms,
-                        Some("Bomb defused".into()),
-                    ));
+                    events.push(
+                        GameEvent::new(
+                            GameKind::Cs2,
+                            EventKind::Cs2BombDefused,
+                            now_ms,
+                            Some("Bomb defused".into()),
+                        )
+                        .with_context(ctx.clone()),
+                    );
                 }
                 _ => {}
             }
@@ -125,16 +144,12 @@ impl Cs2StateTracker {
         self.last_bomb_state = current_bomb;
 
         // Verify local player matches provider SteamID so we never clip spectated teammates.
-        let provider_id = payload.provider.as_ref().and_then(|p| p.steamid.as_deref());
         let player = match payload.player.as_ref() {
             Some(p) => p,
             None => return events,
         };
-        let player_id = player.steamid.as_deref();
-        if let (Some(prov), Some(pl)) = (provider_id, player_id) {
-            if prov != pl {
-                return events;
-            }
+        if !is_local_player {
+            return events;
         }
 
         let current_map = payload.map.as_ref().and_then(|m| m.name.clone());
@@ -179,13 +194,19 @@ impl Cs2StateTracker {
             .and_then(|w| w.weapon_type.as_deref())
             .unwrap_or("");
 
+        let mut push_event = |kind: EventKind, detail: Option<String>| {
+            events.push(
+                GameEvent::new(GameKind::Cs2, kind, now_ms, detail).with_context(ctx.clone()),
+            );
+        };
+
         // Detect kills via round_kills (immediate) or total_kills increase.
         let kill_delta = round_kills
             .saturating_sub(self.last_round_kills)
             .max(total_kills.saturating_sub(self.last_total_kills));
 
         if kill_delta > 0 {
-            let clean_weapon = prettify_weapon_name(weapon_name);
+            let clean_weapon = pretty_cs2_weapon_name(weapon_name);
             let is_hs = round_killhs > self.last_round_killhs;
             let detail = if is_hs {
                 format!("{clean_weapon} (Headshot)")
@@ -193,123 +214,56 @@ impl Cs2StateTracker {
                 clean_weapon.clone()
             };
 
-            events.push(GameEvent::new(
-                GameKind::Cs2,
-                EventKind::Cs2Kill,
-                now_ms,
-                Some(detail.clone()),
-            ));
+            push_event(EventKind::Cs2Kill, Some(detail.clone()));
 
             if is_hs {
-                events.push(GameEvent::new(
-                    GameKind::Cs2,
-                    EventKind::Cs2Headshot,
-                    now_ms,
-                    Some(detail.clone()),
-                ));
+                push_event(EventKind::Cs2Headshot, Some(detail.clone()));
             }
 
             // Multi-kill milestones in the current round.
             match round_kills {
-                2 => events.push(GameEvent::new(
-                    GameKind::Cs2,
-                    EventKind::Cs2DoubleKill,
-                    now_ms,
-                    Some(format!("2K ({clean_weapon})")),
-                )),
-                3 => events.push(GameEvent::new(
-                    GameKind::Cs2,
-                    EventKind::Cs2TripleKill,
-                    now_ms,
-                    Some(format!("3K ({clean_weapon})")),
-                )),
-                4 => events.push(GameEvent::new(
-                    GameKind::Cs2,
-                    EventKind::Cs2QuadKill,
-                    now_ms,
-                    Some(format!("4K ({clean_weapon})")),
-                )),
-                k if k >= 5 => events.push(GameEvent::new(
-                    GameKind::Cs2,
-                    EventKind::Cs2Ace,
-                    now_ms,
-                    Some(format!("ACE ({clean_weapon})")),
-                )),
+                2 => push_event(EventKind::Cs2DoubleKill, Some(format!("2K ({clean_weapon})"))),
+                3 => push_event(EventKind::Cs2TripleKill, Some(format!("3K ({clean_weapon})"))),
+                4 => push_event(EventKind::Cs2QuadKill, Some(format!("4K ({clean_weapon})"))),
+                k if k >= 5 => push_event(EventKind::Cs2Ace, Some(format!("ACE ({clean_weapon})"))),
                 _ => {}
             }
 
             // Weapon-specific highlights.
             if weapon_type.eq_ignore_ascii_case("Knife") || weapon_name.contains("knife") || weapon_name.contains("bayonet") {
-                events.push(GameEvent::new(
-                    GameKind::Cs2,
-                    EventKind::Cs2KnifeKill,
-                    now_ms,
-                    Some(clean_weapon.clone()),
-                ));
+                push_event(EventKind::Cs2KnifeKill, Some(clean_weapon.clone()));
             } else if weapon_name.eq_ignore_ascii_case("weapon_taser") {
-                events.push(GameEvent::new(
-                    GameKind::Cs2,
-                    EventKind::Cs2ZeusKill,
-                    now_ms,
-                    Some("Zeus x27".into()),
-                ));
+                push_event(EventKind::Cs2ZeusKill, Some("Zeus x27".into()));
             } else if weapon_type.eq_ignore_ascii_case("SniperRifle")
                 || matches!(
                     weapon_name,
                     "weapon_awp" | "weapon_ssg08" | "weapon_scar20" | "weapon_g3sg1"
                 )
             {
-                events.push(GameEvent::new(
-                    GameKind::Cs2,
-                    EventKind::Cs2SniperKill,
-                    now_ms,
-                    Some(detail.clone()),
-                ));
+                push_event(EventKind::Cs2SniperKill, Some(detail.clone()));
             } else if weapon_type.eq_ignore_ascii_case("Pistol")
                 || matches!(weapon_name, "weapon_deagle" | "weapon_revolver")
             {
-                events.push(GameEvent::new(
-                    GameKind::Cs2,
-                    EventKind::Cs2DeaglePistolKill,
-                    now_ms,
-                    Some(detail.clone()),
-                ));
+                push_event(EventKind::Cs2DeaglePistolKill, Some(detail.clone()));
             } else if weapon_type.eq_ignore_ascii_case("Grenade") {
-                events.push(GameEvent::new(
-                    GameKind::Cs2,
-                    EventKind::Cs2GrenadeKill,
-                    now_ms,
-                    Some(clean_weapon.clone()),
-                ));
+                push_event(EventKind::Cs2GrenadeKill, Some(clean_weapon.clone()));
             }
 
             // Flashed kill (significant blind level).
             if flashed >= 80 {
-                events.push(GameEvent::new(
-                    GameKind::Cs2,
+                push_event(
                     EventKind::Cs2FlashedKill,
-                    now_ms,
                     Some(format!("Flashed ({flashed}/255) {clean_weapon}")),
-                ));
+                );
             }
         }
 
         if deaths > self.last_deaths {
-            events.push(GameEvent::new(
-                GameKind::Cs2,
-                EventKind::Cs2Death,
-                now_ms,
-                None,
-            ));
+            push_event(EventKind::Cs2Death, None);
         }
 
         if mvps > self.last_mvps {
-            events.push(GameEvent::new(
-                GameKind::Cs2,
-                EventKind::Cs2RoundMvp,
-                now_ms,
-                Some(format!("MVP #{mvps}")),
-            ));
+            push_event(EventKind::Cs2RoundMvp, Some(format!("MVP #{mvps}")));
         }
 
         self.last_round_kills = round_kills;
@@ -322,6 +276,47 @@ impl Cs2StateTracker {
     }
 }
 
+fn build_cs2_context(
+    payload: &Cs2GsiPayload,
+    last_map: Option<&str>,
+    is_local_player: bool,
+) -> GameContext {
+    let map_name = payload
+        .map
+        .as_ref()
+        .and_then(|m| m.name.as_deref())
+        .or(last_map)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(pretty_cs2_map_name);
+
+    let weapon = if is_local_player {
+        payload
+            .player
+            .as_ref()
+            .and_then(|p| active_weapon_info(p.weapons.as_ref()))
+            .and_then(|w| w.name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("unknown"))
+            .map(pretty_cs2_weapon_name)
+    } else {
+        None
+    };
+
+    let match_info = payload.map.as_ref().and_then(|m| {
+        let ct = m.team_ct.as_ref()?.score?;
+        let t = m.team_t.as_ref()?.score?;
+        Some(format!("{ct}-{t}"))
+    });
+
+    GameContext {
+        map_name,
+        champion: None,
+        weapon,
+        match_info,
+    }
+}
+
 fn active_weapon_info(weapons: Option<&HashMap<String, WeaponInfo>>) -> Option<&WeaponInfo> {
     weapons?.values().find(|w| {
         w.state
@@ -330,22 +325,56 @@ fn active_weapon_info(weapons: Option<&HashMap<String, WeaponInfo>>) -> Option<&
     })
 }
 
-fn prettify_weapon_name(raw: &str) -> String {
-    let stripped = raw.strip_prefix("weapon_").unwrap_or(raw);
-    match stripped {
+fn title_case_words(raw: &str) -> String {
+    raw.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = first.to_uppercase().to_string();
+                    out.push_str(&chars.as_str().to_lowercase());
+                    out
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn pretty_cs2_map_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("de_")
+        .or_else(|| trimmed.strip_prefix("cs_"))
+        .or_else(|| trimmed.strip_prefix("ar_"))
+        .or_else(|| trimmed.strip_prefix("dz_"))
+        .unwrap_or(trimmed);
+    title_case_words(stripped)
+}
+
+pub fn pretty_cs2_weapon_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("weapon_").unwrap_or(trimmed);
+    let lower = stripped.to_ascii_lowercase();
+    if lower == "knife" || lower.starts_with("knife_") {
+        return "Knife".into();
+    }
+    match lower.as_str() {
+        "awp" => "AWP".into(),
         "ak47" => "AK-47".into(),
         "m4a1" => "M4A4".into(),
         "m4a1_silencer" => "M4A1-S".into(),
         "deagle" => "Desert Eagle".into(),
-        "awp" => "AWP".into(),
-        "ssg08" => "SSG 08".into(),
         "usp_silencer" => "USP-S".into(),
         "glock" => "Glock-18".into(),
+        "ssg08" => "SSG 08".into(),
         "taser" => "Zeus x27".into(),
         "hegrenade" => "HE Grenade".into(),
         "molotov" => "Molotov".into(),
         "incgrenade" => "Incendiary".into(),
-        other => other.to_uppercase(),
+        other => title_case_words(other),
     }
 }
 
@@ -440,6 +469,7 @@ mod tests {
             map: Some(MapInfo {
                 name: Some("de_mirage".into()),
                 round: Some(round),
+                ..Default::default()
             }),
             round: Some(RoundInfo {
                 phase: Some("live".into()),
@@ -492,5 +522,43 @@ mod tests {
         // Spectating teammate (different steamid) -> MUST ignore!
         let spectate = make_payload("76561198999999999", 3, 4, 4, 20, "weapon_awp", "SniperRifle", 0);
         assert!(tracker.process(&spectate, 10_000).is_empty());
+    }
+
+    #[test]
+    fn attaches_game_context_with_pretty_map_weapon_and_score() {
+        assert_eq!(pretty_cs2_map_name("de_mirage"), "Mirage");
+        assert_eq!(pretty_cs2_map_name("de_dust2"), "Dust2");
+        assert_eq!(pretty_cs2_map_name("de_ancient"), "Ancient");
+        assert_eq!(pretty_cs2_map_name("cs_office"), "Office");
+        assert_eq!(pretty_cs2_weapon_name("weapon_awp"), "AWP");
+        assert_eq!(pretty_cs2_weapon_name("weapon_m4a1_silencer"), "M4A1-S");
+        assert_eq!(pretty_cs2_weapon_name("weapon_knife_karambit"), "Knife");
+
+        let mut tracker = Cs2StateTracker::new();
+
+        let mut seed = make_payload("76561198000000001", 21, 0, 0, 10, "weapon_awp", "SniperRifle", 0);
+        seed.map.as_mut().unwrap().team_ct = Some(TeamScore { score: Some(11) });
+        seed.map.as_mut().unwrap().team_t = Some(TeamScore { score: Some(9) });
+        assert!(tracker.process(&seed, 1_000).is_empty());
+
+        let mut kill = make_payload("76561198000000001", 21, 1, 0, 11, "weapon_awp", "SniperRifle", 0);
+        kill.map.as_mut().unwrap().team_ct = Some(TeamScore { score: Some(11) });
+        kill.map.as_mut().unwrap().team_t = Some(TeamScore { score: Some(9) });
+
+        let events = tracker.process(&kill, 5_000);
+        let kill_event = events
+            .iter()
+            .find(|e| e.kind == EventKind::Cs2Kill)
+            .expect("expected Cs2Kill event");
+
+        assert_eq!(
+            kill_event.context,
+            Some(GameContext {
+                map_name: Some("Mirage".into()),
+                champion: None,
+                weapon: Some("AWP".into()),
+                match_info: Some("11-9".into()),
+            })
+        );
     }
 }

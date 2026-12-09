@@ -1,10 +1,10 @@
-use crate::audio::{snap_mf_aac_bytes_per_sec, TRACK_COMMS, TRACK_GAME, TRACK_MIC};
+use crate::audio::{snap_mf_aac_bytes_per_sec, HypeContext, TRACK_COMMS, TRACK_GAME, TRACK_MIC};
 use crate::audio_dsp::{
     convert_to_48k_stereo_i16, PcmInputFormat, SampleFormat, TARGET_CHANNELS, TARGET_SAMPLE_RATE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use clutchbox_core::config::AudioConfig;
-use clutchbox_core::events::GameKind;
+use clutchbox_core::events::{EventKind, GameEvent, GameKind};
 use clutchbox_core::ring_buffer::{AudioPacket, RamRingBuffer};
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -77,12 +77,13 @@ enum AudioSourceKind {
     Microphone { preferred_name: Option<String> },
 }
 
-pub fn spawn_audio_threads(
+pub(crate) fn spawn_audio_threads(
     config: &AudioConfig,
     game: Option<GameKind>,
     ring_buffer: Arc<Mutex<RamRingBuffer>>,
     clock_start: Instant,
     stop_flag: Arc<AtomicBool>,
+    hype_ctx: Option<HypeContext>,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
     let bitrate_bytes_sec = snap_mf_aac_bytes_per_sec(config.track_bitrate_kbps);
@@ -108,6 +109,7 @@ pub fn spawn_audio_threads(
             Arc::clone(&ring_buffer),
             clock_start,
             Arc::clone(&stop_flag),
+            None,
         );
     }
 
@@ -124,6 +126,7 @@ pub fn spawn_audio_threads(
             Arc::clone(&ring_buffer),
             clock_start,
             Arc::clone(&stop_flag),
+            hype_ctx.clone(),
         );
     }
 
@@ -139,6 +142,7 @@ pub fn spawn_audio_threads(
             ring_buffer,
             clock_start,
             stop_flag,
+            hype_ctx,
         );
     }
 
@@ -155,6 +159,7 @@ fn spawn_one_track(
     ring_buffer: Arc<Mutex<RamRingBuffer>>,
     clock_start: Instant,
     stop_flag: Arc<AtomicBool>,
+    hype_ctx: Option<HypeContext>,
 ) {
     let name = thread_name.to_string();
     if let Ok(h) = std::thread::Builder::new().name(name.clone()).spawn(move || {
@@ -176,6 +181,7 @@ fn spawn_one_track(
             &ring_buffer,
             clock_start,
             &stop_flag,
+            hype_ctx.as_ref(),
         );
 
         unsafe {
@@ -189,6 +195,7 @@ fn spawn_one_track(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_track_supervisor(
     track_name: &str,
     track_id: u8,
@@ -197,6 +204,7 @@ fn run_track_supervisor(
     ring_buffer: &Arc<Mutex<RamRingBuffer>>,
     clock_start: Instant,
     stop_flag: &AtomicBool,
+    hype_ctx: Option<&HypeContext>,
 ) {
     let encoder = match unsafe { MfAacEncoder::new(bitrate_bytes_sec) } {
         Ok(enc) => enc,
@@ -311,6 +319,28 @@ fn run_track_supervisor(
 
             let converted = convert_to_48k_stereo_i16(raw_bytes, pcm_fmt, num_frames as usize, is_silent);
             let _ = unsafe { capture_client.ReleaseBuffer(num_frames) };
+
+            if (track_id == TRACK_COMMS || track_id == TRACK_MIC) && !converted.is_empty() {
+                if let Some(hype) = hype_ctx {
+                    let pcm_out: Vec<f32> = converted
+                        .iter()
+                        .map(|&s| f32::from(s) / 32768.0)
+                        .collect();
+                    let now_ms = clock_start.elapsed().as_millis() as u64;
+                    let trigger = {
+                        let mut det = hype.detector.lock().expect("hype detector lock poisoned");
+                        det.feed_pcm_stereo_f32(track_id, &pcm_out, TARGET_SAMPLE_RATE, now_ms)
+                    };
+                    if let Some(tr) = trigger {
+                        let _ = hype.tx.try_send(GameEvent::new(
+                            hype.game,
+                            EventKind::VoiceHype,
+                            tr.occurred_at_ms,
+                            Some(tr.detail),
+                        ));
+                    }
+                }
+            }
 
             pcm_accum.extend_from_slice(&converted);
             while pcm_accum.len() >= AAC_CHUNK_I16_LEN {

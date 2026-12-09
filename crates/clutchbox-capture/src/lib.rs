@@ -2,6 +2,7 @@ pub mod annexb;
 pub mod audio;
 pub mod audio_dsp;
 pub mod hotkey;
+pub mod hype_detector;
 pub mod mp4_muxer;
 pub mod scaling;
 
@@ -13,11 +14,32 @@ mod win_pipeline;
 mod stub_pipeline;
 
 use anyhow::Result;
-use clutchbox_core::config::{AppConfig, ScalingMode};
+use clutchbox_core::config::{AppConfig, CaptureSourceMode, ScalingMode};
+use clutchbox_core::events::GameKind;
 use clutchbox_core::ring_buffer::RamRingBuffer;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    #[cfg(windows)]
+    {
+        win_pipeline::list_monitors()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CaptureOptions {
@@ -27,11 +49,17 @@ pub struct CaptureOptions {
     pub bitrate_bps: u32,
     pub keyframe_interval_secs: u32,
     pub scaling: ScalingMode,
+    pub capture_mode: CaptureSourceMode,
     pub monitor_index: u32,
+    pub target_game: Option<GameKind>,
 }
 
 impl CaptureOptions {
-    pub fn from_config(config: &AppConfig, scaling: ScalingMode) -> Self {
+    pub fn from_config(
+        config: &AppConfig,
+        scaling: ScalingMode,
+        target_game: Option<GameKind>,
+    ) -> Self {
         let (width, height, fps) = config.video.preset.dimensions_and_fps();
         let bitrate_bps = (config.video.effective_bitrate_mbps() * 1_000_000.0)
             .clamp(1_000_000.0, 100_000_000.0) as u32;
@@ -42,7 +70,9 @@ impl CaptureOptions {
             bitrate_bps,
             keyframe_interval_secs: config.video.keyframe_interval_secs.max(1),
             scaling,
-            monitor_index: 0,
+            capture_mode: config.video.capture_mode,
+            monitor_index: config.video.monitor_index,
+            target_game,
         }
     }
 }

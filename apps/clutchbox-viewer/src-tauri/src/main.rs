@@ -8,7 +8,9 @@ use clutchbox_viewer_core::{
         export_trimmed_clip, extract_preview_audio_tracks, PreviewAudioTrack, TrimExportRequest,
         TrimExportResult,
     },
-    library::{self, scan_clips, ClipEntry},
+    library::{
+        self, compute_storage_summary, scan_clips, BulkDeleteResult, ClipEntry, StorageSummary,
+    },
     settings_api::{
         self, collect_system_info, load_settings, SettingsPayload, SystemInfoPayload,
     },
@@ -61,6 +63,54 @@ async fn delete_clip(clip_id: String, state: State<'_, AppState>) -> Result<(), 
         .await
         .map_err(|err| format!("Delete clip task failed: {err}"))?
         .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn set_clip_favorite(
+    clip_id: String,
+    favorite: bool,
+    state: State<'_, AppState>,
+) -> Result<ClipEntry, String> {
+    let clips_dir = state.current_clips_dir();
+    tokio::task::spawn_blocking(move || library::set_clip_favorite(&clips_dir, &clip_id, favorite))
+        .await
+        .map_err(|err| format!("Set clip favorite task failed: {err}"))?
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn rename_clip_title(
+    clip_id: String,
+    title: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ClipEntry, String> {
+    let clips_dir = state.current_clips_dir();
+    tokio::task::spawn_blocking(move || library::rename_clip_title(&clips_dir, &clip_id, title))
+        .await
+        .map_err(|err| format!("Rename clip title task failed: {err}"))?
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn delete_clips_bulk(
+    clip_ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<BulkDeleteResult, String> {
+    let clips_dir = state.current_clips_dir();
+    tokio::task::spawn_blocking(move || library::delete_clips_bulk(&clips_dir, &clip_ids))
+        .await
+        .map_err(|err| format!("Bulk delete clips task failed: {err}"))
+}
+
+#[tauri::command]
+async fn get_storage_summary(state: State<'_, AppState>) -> Result<StorageSummary, String> {
+    let clips_dir = state.current_clips_dir();
+    tokio::task::spawn_blocking(move || {
+        let clips = scan_clips(&clips_dir).map_err(|err| err.to_string())?;
+        Ok(compute_storage_summary(&clips))
+    })
+    .await
+    .map_err(|err| format!("Storage summary task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -230,6 +280,10 @@ fn main() {
             get_system_info,
             list_clips,
             delete_clip,
+            set_clip_favorite,
+            rename_clip_title,
+            delete_clips_bulk,
+            get_storage_summary,
             prepare_audio_tracks,
             export_clip,
             get_settings,

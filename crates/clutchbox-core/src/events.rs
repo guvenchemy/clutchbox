@@ -28,8 +28,9 @@ impl GameKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
-    // Manual replay
+    // Manual replay & audio hype
     ManualReplay,
+    VoiceHype,
 
     // CS2 events
     Cs2Kill,
@@ -74,6 +75,7 @@ impl EventKind {
     pub fn slug(self) -> &'static str {
         match self {
             Self::ManualReplay => "manual",
+            Self::VoiceHype => "hype",
             Self::Cs2Kill => "1k",
             Self::Cs2Headshot => "hs",
             Self::Cs2DoubleKill => "2k",
@@ -114,6 +116,7 @@ impl EventKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::ManualReplay => "Manual Replay",
+            Self::VoiceHype => "Kahkaha / Coşku",
             Self::Cs2Kill => "Kill",
             Self::Cs2Headshot => "Headshot",
             Self::Cs2DoubleKill => "2K",
@@ -164,6 +167,7 @@ impl EventKind {
             Self::Cs2FlashedKill => 75,
             Self::LolFirstBlood | Self::LolBaronKill | Self::Cs2BombDefused => 72,
             Self::Cs2RoundMvp | Self::LolShutdown => 70,
+            Self::VoiceHype => 65,
             Self::Cs2Headshot | Self::Cs2SniperKill | Self::Cs2GrenadeKill => 60,
             Self::Cs2DeaglePistolKill | Self::LolDragonKill | Self::LolHeraldKill => 50,
             Self::Cs2Kill | Self::LolKill | Self::LolVoidgrubsKill => 40,
@@ -177,6 +181,7 @@ impl EventKind {
     pub fn is_enabled(self, cfg: &AppConfig) -> bool {
         match self {
             Self::ManualReplay => true,
+            Self::VoiceHype => cfg.audio.hype_detector.enabled,
             Self::Cs2Kill => cfg.cs2.enabled && cfg.cs2.events.kill,
             Self::Cs2Headshot => cfg.cs2.enabled && cfg.cs2.events.headshot,
             Self::Cs2DoubleKill => cfg.cs2.enabled && cfg.cs2.events.double_kill,
@@ -216,6 +221,19 @@ impl EventKind {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct GameContext {
+    /// CS2 map (e.g. "de_mirage") or LoL map ("Summoner's Rift").
+    pub map_name: Option<String>,
+    /// LoL active champion (e.g. "Yasuo").
+    pub champion: Option<String>,
+    /// CS2 active weapon (e.g. "AWP", "AK-47").
+    pub weapon: Option<String>,
+    /// Extra match snapshot (e.g. CS2 round score "11-9" or LoL game time "24:15").
+    pub match_info: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GameEvent {
     pub game: GameKind,
@@ -225,6 +243,9 @@ pub struct GameEvent {
     pub wall_time: DateTime<Utc>,
     /// Human-readable extra detail (e.g. "AK-47 Headshot", "Baron Steal").
     pub detail: Option<String>,
+    /// Optional structured game context (map, champion, weapon, match score/time).
+    #[serde(default)]
+    pub context: Option<GameContext>,
 }
 
 impl GameEvent {
@@ -235,6 +256,18 @@ impl GameEvent {
             occurred_at_ms,
             wall_time: Utc::now(),
             detail,
+            context: None,
         }
+    }
+
+    pub fn with_context(mut self, context: GameContext) -> Self {
+        let empty = context.map_name.is_none()
+            && context.champion.is_none()
+            && context.weapon.is_none()
+            && context.match_info.is_none();
+        if !empty {
+            self.context = Some(context);
+        }
+        self
     }
 }

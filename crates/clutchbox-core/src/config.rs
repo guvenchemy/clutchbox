@@ -165,6 +165,25 @@ impl VideoCodec {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureSourceMode {
+    /// Captures the selected monitor via DXGI Desktop Duplication (lowest latency).
+    #[default]
+    Display,
+    /// Captures only the active game window via Windows.Graphics.Capture (hides Alt-Tab desktop).
+    GameWindow,
+}
+
+impl CaptureSourceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Display => "Monitör (DXGI Desktop)",
+            Self::GameWindow => "Sadece Oyun Penceresi (WGC — Alt-Tab Gizli)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VideoConfig {
@@ -174,6 +193,10 @@ pub struct VideoConfig {
     pub bitrate_mbps_override: Option<f64>,
     /// Keyframe (GOP) interval in seconds. 1–2s keeps ring-buffer slicing and viewer seeking instant.
     pub keyframe_interval_secs: u32,
+    /// Capture source mode: full monitor (DXGI) or game window only (WGC, hides Alt-Tab desktop).
+    pub capture_mode: CaptureSourceMode,
+    /// Zero-based DXGI monitor index to capture (0 = primary display).
+    pub monitor_index: u32,
 }
 
 impl Default for VideoConfig {
@@ -183,6 +206,8 @@ impl Default for VideoConfig {
             codec: VideoCodec::Auto,
             bitrate_mbps_override: None,
             keyframe_interval_secs: 1,
+            capture_mode: CaptureSourceMode::Display,
+            monitor_index: 0,
         }
     }
 }
@@ -234,6 +259,38 @@ impl ClippingConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HypeSensitivity {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HypeDetectorConfig {
+    /// Enable pure-DSP laughter / hype voice moment auto-clipping (~0 MB RAM, <0.05% CPU).
+    pub enabled: bool,
+    pub sensitivity: HypeSensitivity,
+    /// Minimum seconds between consecutive hype triggers to prevent clip spam.
+    pub cooldown_secs: u32,
+    /// When both Comms (Discord) and Mic are active, prefer simultaneous dual-channel excitement.
+    pub require_both_channels_when_available: bool,
+}
+
+impl Default for HypeDetectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sensitivity: HypeSensitivity::Medium,
+            cooldown_secs: 60,
+            require_both_channels_when_available: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AudioConfig {
@@ -246,6 +303,8 @@ pub struct AudioConfig {
     pub mic_device_name: Option<String>,
     /// Per-track AAC bitrate in kbps.
     pub track_bitrate_kbps: u32,
+    /// Pure-DSP laughter / hype moment voice detector settings.
+    pub hype_detector: HypeDetectorConfig,
 }
 
 impl Default for AudioConfig {
@@ -257,6 +316,7 @@ impl Default for AudioConfig {
             mic_track_enabled: true,
             mic_device_name: None,
             track_bitrate_kbps: 192,
+            hype_detector: HypeDetectorConfig::default(),
         }
     }
 }

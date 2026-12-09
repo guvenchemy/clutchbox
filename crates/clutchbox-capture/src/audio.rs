@@ -1,6 +1,6 @@
 use clutchbox_core::clip_meta::AudioTrackMeta;
 use clutchbox_core::config::AudioConfig;
-use clutchbox_core::events::GameKind;
+use clutchbox_core::events::{GameEvent, GameKind};
 use clutchbox_core::ring_buffer::RamRingBuffer;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,14 @@ use std::time::Instant;
 pub const TRACK_GAME: u8 = 0;
 pub const TRACK_COMMS: u8 = 1;
 pub const TRACK_MIC: u8 = 2;
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct HypeContext {
+    pub game: GameKind,
+    pub detector: Arc<Mutex<crate::hype_detector::HypeDetector>>,
+    pub tx: tokio::sync::mpsc::Sender<GameEvent>,
+}
 
 /// Snaps any configured AAC bitrate (kbps) to the exact set supported by Windows MF AAC Encoder
 /// (`96`, `128`, `160`, `192` kbps) and returns bytes/sec.
@@ -91,22 +99,36 @@ pub fn start_audio_capture(
     game: Option<GameKind>,
     ring_buffer: Arc<Mutex<RamRingBuffer>>,
     clock_start: Instant,
+    hype_tx: Option<tokio::sync::mpsc::Sender<GameEvent>>,
 ) -> AudioCaptureHandle {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let active_tracks = describe_audio_tracks(config, game);
 
     #[cfg(windows)]
-    let threads = crate::win_audio::spawn_audio_threads(
-        config,
-        game,
-        ring_buffer,
-        clock_start,
-        Arc::clone(&stop_flag),
-    );
+    let threads = {
+        let hype_ctx = match (config.hype_detector.enabled, game, hype_tx) {
+            (true, Some(g), Some(tx)) => Some(HypeContext {
+                game: g,
+                detector: Arc::new(Mutex::new(crate::hype_detector::HypeDetector::new(
+                    config.hype_detector.clone(),
+                ))),
+                tx,
+            }),
+            _ => None,
+        };
+        crate::win_audio::spawn_audio_threads(
+            config,
+            game,
+            ring_buffer,
+            clock_start,
+            Arc::clone(&stop_flag),
+            hype_ctx,
+        )
+    };
 
     #[cfg(not(windows))]
     let threads = {
-        let _ = (ring_buffer, clock_start);
+        let _ = (ring_buffer, clock_start, hype_tx);
         tracing::debug!("WASAPI multi-track audio capture is Windows-only; skipped on non-Windows host");
         Vec::new()
     };

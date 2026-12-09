@@ -1,8 +1,10 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use clutchbox_core::clip_meta::{AudioTrackMeta, ClipMarker, ClipMetadata};
+use clutchbox_core::events::GameKind;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use tracing::warn;
@@ -22,6 +24,39 @@ pub struct ClipEntry {
     pub codec: String,
     pub audio_tracks: Vec<AudioTrackMeta>,
     pub markers: Vec<ClipMarker>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub map_name: Option<String>,
+    #[serde(default)]
+    pub champion: Option<String>,
+    #[serde(default)]
+    pub weapons: Vec<String>,
+    #[serde(default)]
+    pub match_info: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BulkDeleteResult {
+    pub deleted: usize,
+    pub freed_bytes: u64,
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct GameStorageStats {
+    pub clips: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct StorageSummary {
+    pub total_clips: usize,
+    pub total_bytes: u64,
+    pub favorite_clips: usize,
+    pub by_game: HashMap<String, GameStorageStats>,
 }
 
 /// Recursively scans `clips_dir` (up to depth 2, skipping hidden `.`-prefixed directories),
@@ -133,6 +168,12 @@ fn build_clip_entry(mp4_path: &Path, subfolder: Option<&str>) -> Option<ClipEntr
                     codec: meta.codec,
                     audio_tracks: meta.audio_tracks,
                     markers: meta.markers,
+                    title: meta.title,
+                    favorite: meta.favorite,
+                    map_name: meta.map_name,
+                    champion: meta.champion,
+                    weapons: meta.weapons,
+                    match_info: meta.match_info,
                 });
             }
             Err(err) => {
@@ -145,18 +186,10 @@ fn build_clip_entry(mp4_path: &Path, subfolder: Option<&str>) -> Option<ClipEntr
         }
     }
 
-    let created_dt: DateTime<Utc> = file_meta
-        .as_ref()
-        .and_then(|m| m.modified().or_else(|_| m.created()).ok())
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_else(Utc::now);
+    let created_dt: DateTime<Utc> = file_created_at(file_meta.as_ref());
 
     let game = subfolder.unwrap_or("Unknown").to_string();
-    let primary_tag = if subfolder.is_some_and(|f| f.eq_ignore_ascii_case("Exports")) {
-        "export".to_string()
-    } else {
-        "clip".to_string()
-    };
+    let primary_tag = default_primary_tag(subfolder);
 
     Some(ClipEntry {
         id,
@@ -172,6 +205,109 @@ fn build_clip_entry(mp4_path: &Path, subfolder: Option<&str>) -> Option<ClipEntr
         codec: "unknown".to_string(),
         audio_tracks: Vec::new(),
         markers: Vec::new(),
+        title: None,
+        favorite: false,
+        map_name: None,
+        champion: None,
+        weapons: Vec::new(),
+        match_info: None,
+    })
+}
+
+fn file_created_at(file_meta: Option<&fs::Metadata>) -> DateTime<Utc> {
+    file_meta
+        .and_then(|m| m.modified().or_else(|_| m.created()).ok())
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(Utc::now)
+}
+
+fn default_primary_tag(subfolder: Option<&str>) -> String {
+    if subfolder.is_some_and(|f| f.eq_ignore_ascii_case("Exports")) {
+        "export".to_string()
+    } else {
+        "clip".to_string()
+    }
+}
+
+fn infer_game_kind(subfolder: Option<&str>) -> GameKind {
+    if subfolder.is_some_and(|f| f.eq_ignore_ascii_case("lol")) {
+        GameKind::Lol
+    } else {
+        GameKind::Cs2
+    }
+}
+
+fn synthesize_clip_metadata(mp4_path: &Path, subfolder: Option<&str>) -> ClipMetadata {
+    let file_meta = fs::metadata(mp4_path).ok();
+    ClipMetadata {
+        version: 1,
+        game: infer_game_kind(subfolder),
+        primary_tag: default_primary_tag(subfolder),
+        created_at: file_created_at(file_meta.as_ref()),
+        duration_ms: 0,
+        width: 0,
+        height: 0,
+        fps: 0,
+        codec: "unknown".to_string(),
+        audio_tracks: Vec::new(),
+        markers: Vec::new(),
+        title: None,
+        favorite: false,
+        map_name: None,
+        champion: None,
+        weapons: Vec::new(),
+        match_info: None,
+    }
+}
+
+fn mutate_clip_metadata<F>(clips_dir: &Path, clip_id: &str, mutate: F) -> Result<ClipEntry>
+where
+    F: FnOnce(&mut ClipMetadata),
+{
+    let mp4_path = resolve_clip_path(clips_dir, clip_id)?;
+    let subfolder = clip_id.rsplit_once('/').map(|(dir, _)| dir);
+    let sidecar_path = mp4_path.with_extension("json");
+
+    let mut meta = if sidecar_path.is_file() {
+        ClipMetadata::load_json(&sidecar_path)
+            .with_context(|| format!("failed to load sidecar {}", sidecar_path.display()))?
+    } else {
+        synthesize_clip_metadata(&mp4_path, subfolder)
+    };
+
+    mutate(&mut meta);
+    meta.save_json(&sidecar_path)
+        .with_context(|| format!("failed to save sidecar {}", sidecar_path.display()))?;
+
+    build_clip_entry(&mp4_path, subfolder)
+        .with_context(|| format!("failed to build clip entry for {clip_id}"))
+}
+
+/// Sets the favorite flag on a clip's `.json` sidecar (synthesizing one if absent).
+pub fn set_clip_favorite(clips_dir: &Path, clip_id: &str, favorite: bool) -> Result<ClipEntry> {
+    mutate_clip_metadata(clips_dir, clip_id, |meta| {
+        meta.favorite = favorite;
+    })
+}
+
+/// Updates the custom title on a clip's `.json` sidecar (trims whitespace, turns empty into `None`,
+/// and truncates cleanly to 120 characters; synthesizes a sidecar if absent).
+pub fn rename_clip_title(
+    clips_dir: &Path,
+    clip_id: &str,
+    title: Option<String>,
+) -> Result<ClipEntry> {
+    let normalized = title.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(120).collect())
+        }
+    });
+
+    mutate_clip_metadata(clips_dir, clip_id, |meta| {
+        meta.title = normalized;
     })
 }
 
@@ -259,6 +395,53 @@ pub fn delete_clip(clips_dir: &Path, clip_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes multiple clips in bulk, reporting total freed `.mp4` bytes and per-clip failures.
+pub fn delete_clips_bulk(clips_dir: &Path, clip_ids: &[String]) -> BulkDeleteResult {
+    let mut result = BulkDeleteResult {
+        deleted: 0,
+        freed_bytes: 0,
+        failed: Vec::new(),
+    };
+
+    for clip_id in clip_ids {
+        let size_bytes = match resolve_clip_path(clips_dir, clip_id) {
+            Ok(mp4_path) => fs::metadata(&mp4_path).map(|m| m.len()).unwrap_or(0),
+            Err(err) => {
+                result.failed.push(format!("{clip_id}: {err}"));
+                continue;
+            }
+        };
+
+        match delete_clip(clips_dir, clip_id) {
+            Ok(()) => {
+                result.deleted += 1;
+                result.freed_bytes = result.freed_bytes.saturating_add(size_bytes);
+            }
+            Err(err) => {
+                result.failed.push(format!("{clip_id}: {err}"));
+            }
+        }
+    }
+
+    result
+}
+
+/// Computes total clips, disk usage, favorites count, and per-game breakdown across `clips`.
+pub fn compute_storage_summary(clips: &[ClipEntry]) -> StorageSummary {
+    let mut summary = StorageSummary::default();
+    for clip in clips {
+        summary.total_clips += 1;
+        summary.total_bytes = summary.total_bytes.saturating_add(clip.size_bytes);
+        if clip.favorite {
+            summary.favorite_clips += 1;
+        }
+        let stats = summary.by_game.entry(clip.game.clone()).or_default();
+        stats.clips += 1;
+        stats.bytes = stats.bytes.saturating_add(clip.size_bytes);
+    }
+    summary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +497,12 @@ mod tests {
                 label: "ACE".to_string(),
                 detail: None,
             }],
+            title: None,
+            favorite: false,
+            map_name: None,
+            champion: None,
+            weapons: Vec::new(),
+            match_info: None,
         };
         meta.save_json(&mp4_path.with_extension("json"))
             .expect("write sidecar");
@@ -415,5 +604,148 @@ mod tests {
         delete_clip(&root.path, "CS2/clip.mp4").expect("delete_clip");
         assert!(!mp4.exists());
         assert!(!json.exists());
+    }
+
+    #[test]
+    fn sets_clip_favorite_and_synthesizes_missing_sidecar() {
+        let root = TempTestDir::new("favorite");
+        let cs2_dir = root.path.join("CS2");
+        let exports_dir = root.path.join("Exports");
+        fs::create_dir_all(&cs2_dir).unwrap();
+        fs::create_dir_all(&exports_dir).unwrap();
+
+        let cs2_mp4 = cs2_dir.join("ace.mp4");
+        fs::write(&cs2_mp4, b"cs2-bytes").unwrap();
+        write_sample_sidecar(&cs2_mp4, GameKind::Cs2, "ace", Utc::now());
+
+        let updated = set_clip_favorite(&root.path, "CS2/ace.mp4", true).expect("favorite cs2");
+        assert!(updated.favorite);
+        assert_eq!(updated.primary_tag, "ace");
+
+        let unset = set_clip_favorite(&root.path, "CS2/ace.mp4", false).expect("unfavorite cs2");
+        assert!(!unset.favorite);
+
+        // Sidecar-less export MP4 should synthesize a valid sidecar
+        let export_mp4 = exports_dir.join("trimmed.mp4");
+        fs::write(&export_mp4, b"export-bytes").unwrap();
+        assert!(!export_mp4.with_extension("json").exists());
+
+        let fav_export =
+            set_clip_favorite(&root.path, "Exports/trimmed.mp4", true).expect("favorite export");
+        assert!(fav_export.favorite);
+        assert_eq!(fav_export.game, "Exports");
+        assert_eq!(fav_export.primary_tag, "export");
+        assert!(export_mp4.with_extension("json").exists());
+
+        // Path traversal must be rejected
+        assert!(set_clip_favorite(&root.path, "../outside.mp4", true).is_err());
+    }
+
+    #[test]
+    fn renames_clip_title_with_trim_empty_and_truncation() {
+        let root = TempTestDir::new("rename");
+        let lol_dir = root.path.join("LoL");
+        fs::create_dir_all(&lol_dir).unwrap();
+
+        let mp4 = lol_dir.join("penta.mp4");
+        fs::write(&mp4, b"lol-bytes").unwrap();
+
+        let renamed = rename_clip_title(
+            &root.path,
+            "LoL/penta.mp4",
+            Some("   Insane Baron Steal   ".to_string()),
+        )
+        .expect("rename");
+        assert_eq!(renamed.title.as_deref(), Some("Insane Baron Steal"));
+        assert_eq!(renamed.game, "LoL");
+        assert!(mp4.with_extension("json").exists());
+
+        // Long multi-byte string truncated cleanly to 120 chars
+        let long_title = "ğ".repeat(140);
+        let truncated =
+            rename_clip_title(&root.path, "LoL/penta.mp4", Some(long_title)).expect("truncate");
+        assert_eq!(truncated.title.as_ref().map(|s| s.chars().count()), Some(120));
+
+        // Whitespace-only title becomes None
+        let cleared =
+            rename_clip_title(&root.path, "LoL/penta.mp4", Some("   \t\n  ".to_string()))
+                .expect("clear whitespace");
+        assert_eq!(cleared.title, None);
+
+        assert!(rename_clip_title(&root.path, "../evil.mp4", Some("bad".to_string())).is_err());
+    }
+
+    #[test]
+    fn deletes_clips_bulk_and_reports_freed_bytes_and_failures() {
+        let root = TempTestDir::new("bulk_delete");
+        let cs2_dir = root.path.join("CS2");
+        fs::create_dir_all(&cs2_dir).unwrap();
+
+        let clip1 = cs2_dir.join("one.mp4");
+        let clip2 = cs2_dir.join("two.mp4");
+        fs::write(&clip1, b"12345").unwrap();
+        fs::write(&clip2, b"1234567890").unwrap();
+        write_sample_sidecar(&clip1, GameKind::Cs2, "1k", Utc::now());
+
+        let result = delete_clips_bulk(
+            &root.path,
+            &[
+                "CS2/one.mp4".to_string(),
+                "CS2/missing.mp4".to_string(),
+                "../escape.mp4".to_string(),
+                "CS2/two.mp4".to_string(),
+            ],
+        );
+
+        assert_eq!(result.deleted, 2);
+        assert_eq!(result.freed_bytes, 15);
+        assert_eq!(result.failed.len(), 2);
+        assert!(!clip1.exists());
+        assert!(!clip1.with_extension("json").exists());
+        assert!(!clip2.exists());
+    }
+
+    #[test]
+    fn computes_storage_summary_by_game_and_favorites() {
+        let root = TempTestDir::new("storage_summary");
+        let cs2_dir = root.path.join("CS2");
+        let lol_dir = root.path.join("LoL");
+        fs::create_dir_all(&cs2_dir).unwrap();
+        fs::create_dir_all(&lol_dir).unwrap();
+
+        let c1 = cs2_dir.join("a.mp4");
+        let c2 = cs2_dir.join("b.mp4");
+        let l1 = lol_dir.join("c.mp4");
+        fs::write(&c1, vec![0u8; 100]).unwrap();
+        fs::write(&c2, vec![0u8; 250]).unwrap();
+        fs::write(&l1, vec![0u8; 400]).unwrap();
+
+        write_sample_sidecar(&c1, GameKind::Cs2, "ace", Utc::now());
+        write_sample_sidecar(&c2, GameKind::Cs2, "hs", Utc::now());
+        write_sample_sidecar(&l1, GameKind::Lol, "penta_kill", Utc::now());
+
+        set_clip_favorite(&root.path, "CS2/a.mp4", true).unwrap();
+        set_clip_favorite(&root.path, "LoL/c.mp4", true).unwrap();
+
+        let clips = scan_clips(&root.path).unwrap();
+        let summary = compute_storage_summary(&clips);
+
+        assert_eq!(summary.total_clips, 3);
+        assert_eq!(summary.total_bytes, 750);
+        assert_eq!(summary.favorite_clips, 2);
+        assert_eq!(
+            summary.by_game.get("CS2"),
+            Some(&GameStorageStats {
+                clips: 2,
+                bytes: 350,
+            })
+        );
+        assert_eq!(
+            summary.by_game.get("LoL"),
+            Some(&GameStorageStats {
+                clips: 1,
+                bytes: 400,
+            })
+        );
     }
 }

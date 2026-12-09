@@ -75,25 +75,50 @@
           <!-- Left Sidebar: Filters + Clip List -->
           <aside class="clips-sidebar">
             <div class="sidebar-controls">
+              <div class="sidebar-header-row">
+                <span class="sidebar-heading">Klip Kütüphanesi</span>
+                <button type="button" id="btn-toggle-multiselect" class="btn btn-xs btn-secondary" title="Birden fazla klip seçip topluca sil">Toplu Seç</button>
+              </div>
+
               <div class="search-box">
                 <svg class="search-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
                   <circle cx="11" cy="11" r="8"></circle>
                   <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
                 </svg>
-                <input type="search" id="clip-search" placeholder="Klip, etiket veya silah ara..." autocomplete="off" />
+                <input type="search" id="clip-search-input" placeholder="Harita, şampiyon, silah, başlık ara..." autocomplete="off" />
               </div>
 
               <div class="filter-pills" id="game-filter-pills" role="group" aria-label="Oyun filtresi">
                 <button type="button" class="filter-pill active" data-filter="all">Tümü</button>
+                <button type="button" class="filter-pill filter-pill-fav" data-filter="favorites">★ Favoriler</button>
                 <button type="button" class="filter-pill" data-filter="cs2">CS2</button>
                 <button type="button" class="filter-pill" data-filter="lol">LoL</button>
                 <button type="button" class="filter-pill" data-filter="test">Test</button>
                 <button type="button" class="filter-pill" data-filter="exports">Exports</button>
               </div>
+
+              <div id="storage-summary-strip" class="storage-summary-strip" title="Depolama özeti">0 klip · 0 MB</div>
             </div>
 
             <div id="clips-list" class="clips-list">
               <!-- Rendered dynamically -->
+            </div>
+
+            <div id="bulk-action-bar" class="bulk-action-bar hidden">
+              <div class="bulk-action-info">
+                <span id="bulk-selected-text">0 klip seçili (0 MB)</span>
+              </div>
+              <div class="bulk-action-buttons">
+                <button type="button" id="btn-bulk-select-all" class="btn btn-xs btn-secondary">Tümünü Seç</button>
+                <button type="button" id="btn-bulk-delete" class="btn btn-xs btn-danger" disabled>Seçilenleri Sil</button>
+              </div>
+              <div id="bulk-delete-confirm-box" class="bulk-delete-confirm-box hidden">
+                <span id="bulk-delete-confirm-text">Seçili klipler silinsin mi?</span>
+                <div class="bulk-delete-confirm-actions">
+                  <button type="button" id="btn-bulk-delete-confirm" class="btn btn-xs btn-danger">Evet, Sil</button>
+                  <button type="button" id="btn-bulk-delete-cancel" class="btn btn-xs btn-ghost">İptal</button>
+                </div>
+              </div>
             </div>
           </aside>
 
@@ -116,11 +141,19 @@
               <!-- Clip Header -->
               <div class="clip-header">
                 <div class="clip-header-title">
+                  <button type="button" id="btn-active-favorite" class="btn-favorite btn-favorite-header" title="Favorilere ekle / çıkar" aria-label="Favori">☆</button>
                   <span id="active-game-badge" class="game-badge">CS2</span>
                   <span id="active-tag-badge" class="tag-badge">ACE</span>
                   <h1 id="active-clip-name" class="clip-title">clip.mp4</h1>
+                  <button type="button" id="btn-rename-clip" class="btn btn-xs btn-ghost btn-rename-clip" title="Başlığı Düzenle">✎ Başlık Düzenle</button>
+                  <div id="clip-rename-box" class="clip-rename-box hidden">
+                    <input type="text" id="clip-rename-input" class="clip-rename-input" maxlength="120" placeholder="Özel klip başlığı..." autocomplete="off" />
+                    <button type="button" id="btn-rename-save" class="btn btn-xs btn-primary">Kaydet</button>
+                    <button type="button" id="btn-rename-cancel" class="btn btn-xs btn-ghost">İptal</button>
+                  </div>
                 </div>
                 <div class="clip-header-meta">
+                  <div id="active-clip-context-chips" class="clip-meta-chips hidden"></div>
                   <span id="active-clip-specs" class="meta-chip">1920×1080 · 60 FPS</span>
                   <span id="active-clip-size" class="meta-chip">0 MB</span>
                   <span id="active-clip-date" class="meta-chip">—</span>
@@ -255,13 +288,17 @@
 
               <!-- Actions / Export / Delete Bar -->
               <div class="studio-card actions-card">
-                <label class="checkbox-field export-reencode-label">
-                  <input type="checkbox" id="chk-reencode-video" />
-                  <span>
-                    <strong>Tam kare hassas kırpma (yeniden kodla)</strong>
-                    <small>Kapalıyken anında kayıpsız stream copy uygulanır; özel ses miksajı varsa ses yeniden kodlanır.</small>
-                  </span>
-                </label>
+                <div class="export-mode-group">
+                  <label class="export-mode-label" for="export-mode-select">
+                    <strong>Dışa Aktarma Modu</strong>
+                    <select id="export-mode-select" class="export-mode-select">
+                      <option value="copy">Hızlı Kopyala (Kayıpsız video)</option>
+                      <option value="hq">Yeniden Kodla (Yüksek Kalite)</option>
+                      <option value="discord10">Discord (&lt;10 MB — Otomatik Sıkıştır)</option>
+                    </select>
+                  </label>
+                  <small id="export-mode-hint" class="export-mode-hint">Anında kayıpsız stream copy uygulanır; özel ses miksajı varsa ses yeniden kodlanır.</small>
+                </div>
 
                 <div class="actions-buttons">
                   <div id="delete-inline-group" class="delete-inline-group">
@@ -384,6 +421,21 @@
                   </label>
 
                   <label class="form-field">
+                    <span>Yakalama Modu (<code>capture_mode</code>)</span>
+                    <select id="cfg-video-capture-mode">
+                      <option value="display">Monitör (DXGI — En Düşük Gecikme)</option>
+                      <option value="game_window">Sadece Oyun Penceresi (WGC — Alt-Tab Gizli)</option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>Hedef Monitör (<code>monitor_index</code>)</span>
+                    <select id="cfg-video-monitor-index">
+                      <option value="0">Monitör #0 (Birincil)</option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
                     <span>CS2 Ölçekleme (<code>cs2.scaling</code>)</span>
                     <select id="cfg-cs2-scaling">
                       <option value="stretch_to_fill">Stretch to Fill (4:3 / 16:10 siyah bar yok)</option>
@@ -499,6 +551,45 @@
                         </select>
                       </label>
                     </div>
+                  </div>
+
+                  <div class="sub-group hype-sub-card">
+                    <div class="hype-sub-head">
+                      <strong>Kahkaha / Coşku (Hype) Otomatik Klip</strong>
+                      <span class="card-tag">hype_detector</span>
+                    </div>
+
+                    <label class="switch-row">
+                      <span>
+                        <strong>Hype Algılamayı Etkinleştir</strong>
+                        <small>Discord + Mikrofon eşzamanlı gülme/coşku anlarını ~0 MB RAM ile otomatik klipler.</small>
+                      </span>
+                      <input type="checkbox" id="cfg-hype-enabled" class="toggle-switch" />
+                    </label>
+
+                    <div class="form-grid-2 inline-indent">
+                      <label class="form-field">
+                        <span>Hassasiyet (<code>sensitivity</code>)</span>
+                        <select id="cfg-hype-sensitivity">
+                          <option value="low">Düşük</option>
+                          <option value="medium">Orta (Önerilen)</option>
+                          <option value="high">Yüksek</option>
+                        </select>
+                      </label>
+
+                      <label class="form-field">
+                        <span>Bekleme Süresi (<code>cooldown_secs</code>)</span>
+                        <input type="number" id="cfg-hype-cooldown" min="15" max="300" step="5" />
+                      </label>
+                    </div>
+
+                    <label class="switch-row inline-indent">
+                      <span>
+                        <strong>Çift Kanal Doğrulaması</strong>
+                        <small>Discord + Mikrofon birlikte aktifken ikisinin de hareketlenmesini bekle (yanlış tetiklemeyi azaltır).</small>
+                      </span>
+                      <input type="checkbox" id="cfg-hype-both-channels" class="toggle-switch" />
+                    </label>
                   </div>
                 </div>
               </div>

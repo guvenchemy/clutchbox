@@ -17,6 +17,18 @@ pub struct ClipMetadata {
     pub codec: String,
     pub audio_tracks: Vec<AudioTrackMeta>,
     pub markers: Vec<ClipMarker>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub map_name: Option<String>,
+    #[serde(default)]
+    pub champion: Option<String>,
+    #[serde(default)]
+    pub weapons: Vec<String>,
+    #[serde(default)]
+    pub match_info: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
