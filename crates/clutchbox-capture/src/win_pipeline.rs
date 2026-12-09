@@ -569,7 +569,20 @@ impl MfH264Encoder {
                             self.need_input_credits = self.need_input_credits.saturating_add(1);
                         }
                         ME_TRANSFORM_HAVE_OUTPUT => {
-                            let _ = self.read_one_output(ring_buffer, clock_start, counters);
+                            // Per MF Async MFT contract, MF_E_TRANSFORM_STREAM_CHANGE requires an
+                            // immediate follow-up ProcessOutput call without waiting for another event.
+                            for _ in 0..4 {
+                                match self.read_one_output(ring_buffer, clock_start, counters) {
+                                    Ok(ReadOutputStatus::StreamChanged) => continue,
+                                    Ok(
+                                        ReadOutputStatus::Sample | ReadOutputStatus::NeedMoreInput,
+                                    ) => break,
+                                    Err(err) => {
+                                        debug!(?err, "Async MFT read_one_output failed");
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -592,8 +605,8 @@ impl MfH264Encoder {
     ) -> Result<()> {
         loop {
             match self.read_one_output(ring_buffer, clock_start, counters) {
-                Ok(true) => continue,
-                Ok(false) => break,
+                Ok(ReadOutputStatus::Sample | ReadOutputStatus::StreamChanged) => continue,
+                Ok(ReadOutputStatus::NeedMoreInput) => break,
                 Err(err) => return Err(err),
             }
         }
@@ -605,7 +618,7 @@ impl MfH264Encoder {
         ring_buffer: &Arc<Mutex<RamRingBuffer>>,
         clock_start: Instant,
         counters: &CaptureCounters,
-    ) -> Result<bool> {
+    ) -> Result<ReadOutputStatus> {
         let prealloc_sample = if self.mft_provides_samples {
             None
         } else {
@@ -662,7 +675,7 @@ impl MfH264Encoder {
                         });
                     }
                 }
-                Ok(true)
+                Ok(ReadOutputStatus::Sample)
             }
             Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                 debug!("H.264 MFT signaled MF_E_TRANSFORM_STREAM_CHANGE; renegotiating output type");
@@ -679,12 +692,14 @@ impl MfH264Encoder {
                 self.mft_provides_samples = (out_info.dwFlags & provide_mask) != 0;
                 self.output_buf_size = out_info.cbSize.max(1024 * 1024);
                 cache_mft_sequence_header(&new_type, ring_buffer);
-                Ok(true)
+                Ok(ReadOutputStatus::StreamChanged)
             }
-            Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(false),
+            Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                Ok(ReadOutputStatus::NeedMoreInput)
+            }
             Err(err) => {
                 debug!(?err, "MFT ProcessOutput returned non-fatal status");
-                Ok(false)
+                Ok(ReadOutputStatus::NeedMoreInput)
             }
         }
     }
@@ -709,7 +724,8 @@ impl MfH264Encoder {
                     continue;
                 }
                 match self.read_one_output(ring_buffer, clock_start, counters) {
-                    Ok(true) => {
+                    Ok(ReadOutputStatus::StreamChanged) => continue,
+                    Ok(ReadOutputStatus::Sample) => {
                         drained += 1;
                     }
                     _ => {
@@ -718,7 +734,8 @@ impl MfH264Encoder {
                 }
             } else {
                 match self.read_one_output(ring_buffer, clock_start, counters) {
-                    Ok(true) => {
+                    Ok(ReadOutputStatus::StreamChanged) => continue,
+                    Ok(ReadOutputStatus::Sample) => {
                         drained += 1;
                     }
                     _ => break,
@@ -726,6 +743,12 @@ impl MfH264Encoder {
             }
         }
     }
+}
+
+enum ReadOutputStatus {
+    Sample,
+    StreamChanged,
+    NeedMoreInput,
 }
 
 unsafe fn cache_mft_sequence_header(

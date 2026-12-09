@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows::core::{implement, Interface, GUID, HRESULT, PROPVARIANT};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_NOTIMPL};
+use windows::Win32::Foundation::{
+    CloseHandle, E_ACCESSDENIED, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL,
+};
 use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, eCapture, eCommunications, eConsole, eRender, IAudioCaptureClient,
     IAudioClient, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
@@ -54,6 +56,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 
 const MF_E_TRANSFORM_NEED_MORE_INPUT: HRESULT = HRESULT(0xC00D6D72_u32 as i32);
 const ERROR_NOT_SUPPORTED_HR: HRESULT = HRESULT(0x80070032_u32 as i32);
+const ERROR_NOT_FOUND_HR: HRESULT = HRESULT(0x80070490_u32 as i32);
 const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const AAC_FRAME_SAMPLES: usize = 1024;
@@ -421,9 +424,17 @@ fn run_track_supervisor(
 
 fn is_unsupported_os_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
-        cause
-            .downcast_ref::<windows::core::Error>()
-            .is_some_and(|we| we.code() == E_NOTIMPL || we.code() == ERROR_NOT_SUPPORTED_HR)
+        cause.downcast_ref::<windows::core::Error>().is_some_and(|we| {
+            matches!(
+                we.code(),
+                E_NOTIMPL
+                    | ERROR_NOT_SUPPORTED_HR
+                    | E_INVALIDARG
+                    | E_NOINTERFACE
+                    | ERROR_NOT_FOUND_HR
+                    | E_ACCESSDENIED
+            )
+        })
     })
 }
 

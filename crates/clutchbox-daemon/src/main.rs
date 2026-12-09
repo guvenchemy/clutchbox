@@ -17,6 +17,7 @@ use clutchbox_core::events::{EventKind, GameContext, GameEvent, GameKind};
 use clutchbox_core::ring_buffer::RamRingBuffer;
 use clutchbox_core::steam_gsi;
 use clutchbox_games::{cs2_gsi, lol_live};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -262,6 +263,8 @@ async fn main() -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut proc_tick = tokio::time::interval(Duration::from_secs(2));
     let mut cfg_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut pending_clip_writes: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let reserved_clip_paths: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
 
     info!(
         mode = if cli.listen_events { "listen-events" } else { "live-capture" },
@@ -284,7 +287,17 @@ async fn main() -> Result<()> {
                     "Game event received"
                 );
                 if let Some(completed) = chainer.on_event(ev, &config) {
-                    handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
+                    track_clip_write(
+                        &mut pending_clip_writes,
+                        handle_completed_clip(
+                            &completed,
+                            &config,
+                            &ring_buffer,
+                            active_session.as_ref(),
+                            latest_game_ctx.as_ref(),
+                            &reserved_clip_paths,
+                        ),
+                    );
                 }
             }
             Some(()) = hk_rx.recv() => {
@@ -292,7 +305,17 @@ async fn main() -> Result<()> {
                 let now_ms = clock_start.elapsed().as_millis() as u64;
                 info!(game = target_game.folder_name(), secs = config.clipping.manual_replay_secs, "Manual Instant Replay hotkey triggered");
                 let completed = chainer.trigger_manual_replay(target_game, now_ms, &config.clipping);
-                handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
+                track_clip_write(
+                    &mut pending_clip_writes,
+                    handle_completed_clip(
+                        &completed,
+                        &config,
+                        &ring_buffer,
+                        active_session.as_ref(),
+                        latest_game_ctx.as_ref(),
+                        &reserved_clip_paths,
+                    ),
+                );
             }
             Some(action) = tray_rx.recv() => {
                 match action {
@@ -300,7 +323,17 @@ async fn main() -> Result<()> {
                         let target_game = active_session.as_ref().map(|s| s.game).unwrap_or(GameKind::Cs2);
                         let now_ms = clock_start.elapsed().as_millis() as u64;
                         let completed = chainer.trigger_manual_replay(target_game, now_ms, &config.clipping);
-                        handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
+                        track_clip_write(
+                            &mut pending_clip_writes,
+                            handle_completed_clip(
+                                &completed,
+                                &config,
+                                &ring_buffer,
+                                active_session.as_ref(),
+                                latest_game_ctx.as_ref(),
+                                &reserved_clip_paths,
+                            ),
+                        );
                     }
                     TrayAction::OpenClipsDir => {
                         let _ = std::fs::create_dir_all(&config.general.clips_dir);
@@ -330,7 +363,17 @@ async fn main() -> Result<()> {
             _ = tick.tick() => {
                 let now_ms = clock_start.elapsed().as_millis() as u64;
                 if let Some(completed) = chainer.tick(now_ms) {
-                    handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
+                    track_clip_write(
+                        &mut pending_clip_writes,
+                        handle_completed_clip(
+                            &completed,
+                            &config,
+                            &ring_buffer,
+                            active_session.as_ref(),
+                            latest_game_ctx.as_ref(),
+                            &reserved_clip_paths,
+                        ),
+                    );
                 }
             }
             _ = proc_tick.tick(), if !cli.listen_events && cli.force_game.is_none() => {
@@ -347,7 +390,17 @@ async fn main() -> Result<()> {
                     if let Some(session) = active_session.take() {
                         let now_ms = clock_start.elapsed().as_millis() as u64;
                         if let Some(completed) = chainer.flush(now_ms) {
-                            handle_completed_clip(&completed, &config, &ring_buffer, Some(&session), latest_game_ctx.as_ref());
+                            track_clip_write(
+                                &mut pending_clip_writes,
+                                handle_completed_clip(
+                                    &completed,
+                                    &config,
+                                    &ring_buffer,
+                                    Some(&session),
+                                    latest_game_ctx.as_ref(),
+                                    &reserved_clip_paths,
+                                ),
+                            );
                         }
                         let _ = tokio::task::spawn_blocking(move || session.stop()).await;
                         ring_buffer.lock().expect("ring lock").clear();
@@ -403,7 +456,17 @@ async fn main() -> Result<()> {
                                 if let Some(session) = active_session.take() {
                                     let now_ms = clock_start.elapsed().as_millis() as u64;
                                     if let Some(completed) = chainer.flush(now_ms) {
-                                        handle_completed_clip(&completed, &config, &ring_buffer, Some(&session), latest_game_ctx.as_ref());
+                                        track_clip_write(
+                                            &mut pending_clip_writes,
+                                            handle_completed_clip(
+                                                &completed,
+                                                &config,
+                                                &ring_buffer,
+                                                Some(&session),
+                                                latest_game_ctx.as_ref(),
+                                                &reserved_clip_paths,
+                                            ),
+                                        );
                                     }
                                     let game = session.game;
                                     let _ = tokio::task::spawn_blocking(move || session.stop()).await;
@@ -445,10 +508,23 @@ async fn main() -> Result<()> {
     // Clean teardown on exit
     let now_ms = clock_start.elapsed().as_millis() as u64;
     if let Some(completed) = chainer.flush(now_ms) {
-        handle_completed_clip(&completed, &config, &ring_buffer, active_session.as_ref(), latest_game_ctx.as_ref());
+        track_clip_write(
+            &mut pending_clip_writes,
+            handle_completed_clip(
+                &completed,
+                &config,
+                &ring_buffer,
+                active_session.as_ref(),
+                latest_game_ctx.as_ref(),
+                &reserved_clip_paths,
+            ),
+        );
     }
     if let Some(session) = active_session.take() {
         let _ = tokio::task::spawn_blocking(move || session.stop()).await;
+    }
+    for write_task in pending_clip_writes.drain(..) {
+        let _ = write_task.await;
     }
     if let Some(hk) = hotkey_handle.take() {
         hk.stop();
@@ -561,13 +637,24 @@ fn start_game_session(
     }
 }
 
+fn track_clip_write(
+    pending: &mut Vec<tokio::task::JoinHandle<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+) {
+    pending.retain(|h| !h.is_finished());
+    if let Some(h) = handle {
+        pending.push(h);
+    }
+}
+
 fn handle_completed_clip(
     clip: &CompletedClipRequest,
     config: &AppConfig,
     ring_buffer: &Arc<Mutex<RamRingBuffer>>,
     session: Option<&ActiveSession>,
     fallback_ctx: Option<&GameContext>,
-) {
+    reserved_paths: &Arc<Mutex<HashSet<PathBuf>>>,
+) -> Option<tokio::task::JoinHandle<()>> {
     let marker_summary: Vec<String> = clip
         .markers
         .iter()
@@ -589,7 +676,7 @@ fn handle_completed_clip(
             markers = %marker_summary.join(", "),
             "Clip window completed, but RAM ring buffer has no encoded frames yet"
         );
-        return;
+        return None;
     };
 
     let (width, height, fps) = config.video.preset.dimensions_and_fps();
@@ -655,11 +742,29 @@ fn handle_completed_clip(
     };
 
     let game_dir = config.general.clips_dir.join(clip.game.folder_name());
-    let out_path = unique_clip_path(&game_dir, &clip.suggested_filename());
+    let out_path =
+        unique_clip_path_reserved(&game_dir, &clip.suggested_filename(), reserved_paths);
     let audio_bps = config.audio.track_bitrate_kbps.saturating_mul(1000);
     let play_chime = config.general.play_sound_on_clip;
+    let reserved_release = Arc::clone(reserved_paths);
 
-    tokio::task::spawn_blocking(move || {
+    Some(tokio::task::spawn_blocking(move || {
+        struct PathReservationGuard {
+            set: Arc<Mutex<HashSet<PathBuf>>>,
+            path: PathBuf,
+        }
+        impl Drop for PathReservationGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.set.lock() {
+                    guard.remove(&self.path);
+                }
+            }
+        }
+        let _reservation = PathReservationGuard {
+            set: reserved_release,
+            path: out_path.clone(),
+        };
+
         match write_h264_mp4_and_sidecar(
             &out_path,
             &snapshot,
@@ -686,7 +791,7 @@ fn handle_completed_clip(
                 error!(?err, path = %out_path.display(), "Failed to mux clip to MP4");
             }
         }
-    });
+    }))
 }
 
 async fn run_record_test(config: &AppConfig, secs: u64, scaling: ScalingMode) -> Result<()> {
@@ -815,9 +920,27 @@ fn shift_markers_to_actual_start(
         .collect()
 }
 
+#[cfg(test)]
 fn unique_clip_path(dir: &Path, filename: &str) -> PathBuf {
+    let empty = Arc::new(Mutex::new(HashSet::new()));
+    unique_clip_path_reserved(dir, filename, &empty)
+}
+
+fn unique_clip_path_reserved(
+    dir: &Path,
+    filename: &str,
+    reserved: &Arc<Mutex<HashSet<PathBuf>>>,
+) -> PathBuf {
+    let mut guard = reserved
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let is_available = |p: &Path, set: &HashSet<PathBuf>| {
+        !set.contains(p) && !p.exists() && !p.with_extension("json").exists()
+    };
+
     let candidate = dir.join(filename);
-    if !candidate.exists() && !candidate.with_extension("json").exists() {
+    if is_available(&candidate, &guard) {
+        guard.insert(candidate.clone());
         return candidate;
     }
     let path = Path::new(filename);
@@ -831,11 +954,14 @@ fn unique_clip_path(dir: &Path, filename: &str) -> PathBuf {
         .unwrap_or("mp4");
     for n in 2..10_000u32 {
         let next = dir.join(format!("{stem}_{n}.{ext}"));
-        if !next.exists() && !next.with_extension("json").exists() {
+        if is_available(&next, &guard) {
+            guard.insert(next.clone());
             return next;
         }
     }
-    dir.join(format!("{stem}_{}.{ext}", Utc::now().timestamp_millis()))
+    let fallback = dir.join(format!("{stem}_{}.{ext}", Utc::now().timestamp_millis()));
+    guard.insert(fallback.clone());
+    fallback
 }
 
 #[cfg(windows)]
@@ -1049,5 +1175,21 @@ mod tests {
         // Ring buffer trimmed 1_200ms later (11_200ms) -> marker moves to 8_800ms
         let shifted_later = shift_markers_to_actual_start(&clip, 11_200);
         assert_eq!(shifted_later[0].offset_ms, 8_800);
+    }
+
+    #[test]
+    fn unique_clip_path_reserved_prevents_in_flight_same_second_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "clutchbox_reserved_clip_{}",
+            std::process::id()
+        ));
+        let reserved = Arc::new(Mutex::new(HashSet::new()));
+        let name = "CS2_2026-12-09_21-45-00_manual_replay.mp4";
+
+        // Neither file exists on disk yet; consecutive calls must still get distinct paths.
+        let p1 = unique_clip_path_reserved(&dir, name, &reserved);
+        let p2 = unique_clip_path_reserved(&dir, name, &reserved);
+        assert_eq!(p1, dir.join(name));
+        assert_eq!(p2, dir.join("CS2_2026-12-09_21-45-00_manual_replay_2.mp4"));
     }
 }

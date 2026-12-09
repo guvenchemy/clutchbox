@@ -2,10 +2,10 @@
 
 - **Last updated:** 2026-12-09
 - **Repo:** `/home/guvenchemy/everythig/projects/clutchbox` → `https://github.com/guvenchemy/clutchbox` (private, branch `main`)
-- **Status:** `v0.2.1` hardening complete (all P0/P1/P2 audit findings fixed across core, games, daemon, capture/audio/muxer, viewer, installer, and CI; 75/75 local unit tests passing). Waiting for real RTX 5070 Windows desktop testing after exams (Jan 12).
+- **Status:** `v0.2.2` hardening complete (all audit & post-fix review findings fixed: async MFT `STREAM_CHANGE` immediate follow-up `ProcessOutput`, anti-cheat/Win10 `TRACK_GAME` loopback fallback codes, deadlock-free tray/hotkey shutdown, tracked in-flight clip writes + TOCTOU-free path reservation; 76/76 local unit tests passing). Waiting for real RTX 5070 Windows desktop testing after exams (Jan 12).
 
 ## Architecture Summary
-- **Workspace crates (`Cargo.toml`, 75/75 unit tests passing):**
+- **Workspace crates (`Cargo.toml`, 76/76 unit tests passing):**
   - `crates/clutchbox-core`: `config.toml` schema (`VideoPreset`, `VideoCodec` with honest H.264 1.0x `Auto` bitrate, `CaptureSourceMode` Display/GameWindow, `monitor_index`, per-game `ScalingMode`, `HypeDetectorConfig`, 16 CS2 + 18 LoL event toggles, audio track config, live RAM ring buffer estimator including `chain_window_secs` headroom), `EventChainer` (with `close_at_ms = end_ms + chain_window` so 250ms ticks never cut chains early, plus `map_name`/`champion`/`weapons`/`match_info`), GOP-aligned `RamRingBuffer` with hard memory cap even if video stalls + validated persistent H.264 SPS/PPS (`>= 4` bytes) cache, `ClipMetadata` (including `AudioTrackMeta.stream_index` for exact logical-to-MP4 stream mapping, `title`, `favorite`, `map_name`, `champion`, `weapons`, `match_info`), Steam `libraryfolders.vdf` + CS2 GSI installer.
   - `crates/clutchbox-games`: CS2 GSI HTTP server (`127.0.0.1:47321/cs2/gsi`, strict `provider`/`player` SteamID spectator filter, round-transition stale `round_kills` guard, map-change re-seed before bomb checks, prettified map/weapon/score) + LoL Live Client Data API poller (`https://127.0.0.1:2999`, gated when LoL is closed, 5-failure reconnect tolerance before reset, exact Riot ID `#TAG` disambiguation, Shutdown streak tracking, champion/map/match time).
   - `crates/clutchbox-capture`: Multi-adapter DXGI enumeration (`list_monitors()` + `monitor_index`), strict Windows.Graphics.Capture (`WgcWindowCapturer` with Alt-Tab desktop privacy preserved — no silent DXGI fallback, 1s auto-reattach retry, `ContentSize` scaling), universal GPU `ScalingMode`, D3D11VideoProcessor + 8-slot NV12 pool + Media Foundation H.264 HW MFT (non-blocking async polling, `MF_E_TRANSFORM_STREAM_CHANGE` renegotiation, B-frames disabled, out-of-band `MF_MT_MPEG_SEQUENCE_HEADER` caching, drain on shutdown, zero busy-spin), WASAPI Process Loopback (24-bit PCM support, 5.1/7.1 surround downmix, 2s PID change re-attach for Discord/game restarts, monotonic AAC PTS, flush/drain, OS-only system fallback) + pure-DSP Laughter/Hype voice moment detector (`hype_detector.rs`, zero per-packet alloc, calibrated `-44 dBFS` presence & time-aware floor), atomic `.mp4.tmp` / `.json.tmp` 4-track MP4 muxer recording exact `stream_index` per written track, hot-reloadable global manual hotkey (`HotkeyHandle` with clean `WM_QUIT` + `UnregisterHotKey`).
@@ -17,11 +17,11 @@
   - `apps/clutchbox-viewer/ui/`: Zero-npm vanilla HTML/CSS/JS dark Moments-style UI with accurate logical track labels/colors, synced Web Audio API 3-track mixer (`loadedmetadata`, error fallback, shorter-track EOF guard, trim-loop restart, preserved playbackRate), instant search/favorites/rename/bulk-delete, accurate Discord `<10 MB` export preset, and safe Settings persistence.
 
 - **Windows 1-Click Installer (`installer/clutchbox.iss`):**
-  - Inno Setup 6 per-user installer (`ClutchBox-Setup-0.2.1-x86_64.exe`, zero UAC prompt, installs to `%LOCALAPPDATA%\Programs\ClutchBox`) bundling `clutchbox-daemon.exe`, `clutchbox-viewer.exe`, and static `ffmpeg.exe`.
+  - Inno Setup 6 per-user installer (`ClutchBox-Setup-0.2.2-x86_64.exe`, zero UAC prompt, installs to `%LOCALAPPDATA%\Programs\ClutchBox`) bundling `clutchbox-daemon.exe`, `clutchbox-viewer.exe`, and static `ffmpeg.exe`.
   - Auto-runs `--install-gsi`, registers optional Windows auto-start (`HKCU\...\Run\ClutchBox`), checks WebView2 Runtime availability, and terminates process trees (`taskkill /F /T`) cleanly on upgrade/uninstall.
 
 ## Next Concrete Steps (Windows Desktop Testing — After Jan 12)
-1. Download **`ClutchBox-Setup-0.2.1-x86_64.exe`** from GitHub Releases (`v0.2.1`) on the RTX 5070 Windows desktop and double-click to install.
+1. Download **`ClutchBox-Setup-0.2.2-x86_64.exe`** from GitHub Releases (`v0.2.2`) on the RTX 5070 Windows desktop and double-click to install.
 2. Run **ClutchBox Diagnostics** and **ClutchBox 10s Record Test** from the Start Menu to verify real RTX 5070 NVENC, multi-monitor listing, WASAPI loopback/mic capture, and 4-track MP4 playback.
 3. Test **WGC Game-Window mode** (Alt-Tab privacy) and **Kahkaha/Coşku (Hype)** detector in live CS2 (4:3) and LoL matches with friends on Discord.
 4. Open **ClutchBox Viewer** from desktop/tray to verify track labels, search/favorites/rename/bulk-delete, live 3-track audio mixing, Discord `<10 MB` export, and Settings hot-reload.

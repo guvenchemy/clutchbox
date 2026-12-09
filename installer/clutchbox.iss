@@ -3,7 +3,7 @@
 ;   iscc /DAppVersion=1.0.0 /DDistDir=..\dist\windows-x86_64 /DIconFile=..\apps\clutchbox-viewer\src-tauri\icons\icon.ico /DOutputDir=..\dist\installer installer\clutchbox.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.2.1"
+  #define AppVersion "0.2.2"
 #endif
 #ifndef DistDir
   #define DistDir "..\dist\windows-x86_64"

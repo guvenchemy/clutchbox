@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -38,6 +38,7 @@ struct TrayStatusState {
 pub struct TrayHandle {
     state: Arc<Mutex<TrayStatusState>>,
     thread_id: Arc<AtomicU32>,
+    shutdown_requested: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -50,6 +51,7 @@ impl TrayHandle {
                 tooltip: DEFAULT_TOOLTIP.to_string(),
             })),
             thread_id: Arc::new(AtomicU32::new(0)),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
             thread: None,
         }
     }
@@ -73,9 +75,10 @@ impl TrayHandle {
     }
 
     pub fn shutdown(&mut self) {
+        self.shutdown_requested.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
-            let tid = self.thread_id.swap(0, std::sync::atomic::Ordering::SeqCst);
+            let tid = self.thread_id.swap(0, Ordering::SeqCst);
             if tid != 0 {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
@@ -109,9 +112,10 @@ pub fn spawn_system_tray(init: TrayInit, tx: mpsc::Sender<TrayAction>) -> TrayHa
     {
         let state = Arc::clone(&handle.state);
         let thread_id = Arc::clone(&handle.thread_id);
+        let shutdown_requested = Arc::clone(&handle.shutdown_requested);
         handle.thread = std::thread::Builder::new()
             .name("clutchbox-tray".into())
-            .spawn(move || run_windows_tray(init, tx, state, thread_id))
+            .spawn(move || run_windows_tray(init, tx, state, thread_id, shutdown_requested))
             .ok();
     }
 
@@ -172,8 +176,8 @@ fn run_windows_tray(
     tx: mpsc::Sender<TrayAction>,
     state: Arc<Mutex<TrayStatusState>>,
     thread_id: Arc<AtomicU32>,
+    shutdown_requested: Arc<AtomicBool>,
 ) {
-    use std::sync::atomic::Ordering;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -299,9 +303,9 @@ fn run_windows_tray(
     // Standard Win32 message loop required for Shell_NotifyIconW tray menu events.
     unsafe {
         let mut msg = MSG::default();
-        loop {
+        while !shutdown_requested.load(Ordering::SeqCst) {
             let ret = GetMessageW(&mut msg, None, 0, 0).0;
-            if ret <= 0 {
+            if ret <= 0 || shutdown_requested.load(Ordering::SeqCst) {
                 break;
             }
             let _ = TranslateMessage(&msg);

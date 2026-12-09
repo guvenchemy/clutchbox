@@ -180,7 +180,9 @@ fn run_windows_hotkey_loop(
         RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
         MOD_SHIFT, MOD_WIN,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, PeekMessageW, MSG, PM_NOREMOVE, WM_HOTKEY,
+    };
 
     const HOTKEY_ID: i32 = 1;
 
@@ -205,11 +207,13 @@ fn run_windows_hotkey_loop(
             let _ = ready_tx.send(Err(err.to_string()));
             return;
         }
+        let mut msg = MSG::default();
+        // Force Win32 message queue creation BEFORE publishing thread_id so PostThreadMessageW(WM_QUIT) cannot race.
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         let thread_id = GetCurrentThreadId();
         let _ = ready_tx.send(Ok(thread_id));
         tracing::info!(hotkey = label, "Global manual replay hotkey registered");
 
-        let mut msg = MSG::default();
         loop {
             let ret = GetMessageW(&mut msg, None, 0, 0).0;
             if ret <= 0 {
